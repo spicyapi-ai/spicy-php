@@ -475,6 +475,18 @@ $t = new FakeTransport([envelope($docTicket)]);
 check('a 20 MiB PDF is not refused locally and is declared as application/pdf',
     json_decode($t->calls[0]['body'], true) === ['contentType' => 'application/pdf', 'bytes' => 20 * 1024 * 1024]);
 
+foreach (['mesh.glb' => 'model/gltf-binary', 'RIG.FBX' => 'model/x-fbx', 'prop.obj' => 'model/obj', 'part.STL' => 'model/stl'] as $modelPath => $expectedModelType) {
+    $modelType = $inferred($modelPath);
+    check("$modelPath inferred as $expectedModelType", $modelType?->value === $expectedModelType);
+    check("$modelPath isModel3d and not isDocument", $modelType !== null && $modelType->isModel3d() && !$modelType->isDocument());
+    check("$modelPath gets the 90 MiB ceiling", $modelType?->maxBytes() === 94371840);
+}
+try {
+    (new SpicyClient(transport: new FakeTransport([]), sleeper: $noSleep))
+        ->createUploadUrl(UploadContentType::Glb, 94371841);
+    check('3D model over 90 MiB rejected locally', false);
+} catch (SpicyUploadError $e) { check('3D model over 90 MiB rejected locally', $e->status === 413); }
+
 // The enum must equal the pinned contract's list. scripts/check_contract.php compares against the
 // published contract over the network; this runs offline, so a forgotten case fails every local run.
 $pinned = (string) file_get_contents(__DIR__ . '/../contracts/openapi.yaml');
@@ -1324,7 +1336,7 @@ function pinnedEnum(string $contract, string $anchor, string $field, int $window
     if ($start === false) { return []; }
     $section = substr($contract, $start, $window);
     $at = strpos($section, $field);
-    if ($at === false || preg_match('/enum:\s*\[([^\]]+)\]/', substr($section, $at, 600), $m) !== 1) { return []; }
+    if ($at === false || preg_match('/enum:\s*\[([^\]]+)\]/', substr($section, $at, 2000), $m) !== 1) { return []; }
     $values = array_map(static fn (string $v): string => trim(trim($v), "'\""), explode(',', $m[1]));
     sort($values);
 
@@ -1336,8 +1348,36 @@ $enumValues = static function (string $enum): array {
 
     return $values;
 };
+$nonAssetErrorReasons = [
+    'adult_confirmation_required',
+    'checkout_expires_on_its_own',
+    'checkout_not_cancelable',
+    'connector_cap_exceeded',
+    'connector_cap_required',
+    'custom_lora_disabled',
+    'mcp_account_not_allowed',
+    'minor_safety',
+    'public_figure',
+    'real_people_attestation_required',
+    'real_person_rejected',
+    'region_model_unavailable',
+    'safety_policy_blocked',
+    'safety_review_required',
+    'subject_swap_disabled',
+    'uk_prohibited',
+    'unsupported_combination',
+    'unverified_cap_exceeded',
+];
+$assetReasonValues = $enumValues(AssetErrorReason::class);
+check('non-asset error reasons do not overlap AssetErrorReason',
+    array_intersect($assetReasonValues, $nonAssetErrorReasons) === []);
+$allReasonValues = array_merge($assetReasonValues, $nonAssetErrorReasons);
+sort($allReasonValues);
+$contractReasons = pinnedEnum($pinned, '    ErrorEnvelope:', '                reason:');
+check('AssetErrorReason plus non-asset reasons equals the pinned contract enum',
+    $contractReasons !== [] && $allReasonValues === $contractReasons,
+    implode(',', array_diff($contractReasons, $allReasonValues)) . ' | ' . implode(',', array_diff($allReasonValues, $contractReasons)));
 foreach ([
-    'AssetErrorReason' => [AssetErrorReason::class, '    ErrorEnvelope:', '                reason:'],
     'AssetSort' => [AssetSort::class, 'operationId: listAssets', 'name: sort'],
     'AssetSource' => [AssetSource::class, '    AssetCreateRequest:', 'source:'],
 ] as $label => [$enum, $anchor, $field]) {

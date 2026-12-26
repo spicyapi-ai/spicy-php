@@ -62,7 +62,7 @@ function enumAfter(string $contract, string $anchor, string $field, int $windowC
         fwrite(STDERR, "[contract] {$anchor} has no {$field}\n");
         exit(1);
     }
-    if (!preg_match('/enum:\s*\[([^\]]+)\]/', substr($window, $at, 600), $m)) {
+    if (!preg_match('/enum:\s*\[([^\]]+)\]/', substr($window, $at, 2000), $m)) {
         fwrite(STDERR, "[contract] {$anchor}{$field} has no enum\n");
         exit(1);
     }
@@ -103,6 +103,39 @@ function enumValues(string $enum): array
     return $values;
 }
 
+// Reasons the contract shares with other surfaces (hosted MCP limits, policy/compliance gates,
+// checkout lifecycle, quote validation, and feature toggles). They are not asset-library reasons,
+// and SpicyApiError::$reason passes them through unchanged. Listing them here keeps the comparison
+// exact, so a reason added to the contract later still has to be placed on purpose.
+$nonAssetErrorReasons = [
+    'adult_confirmation_required',
+    'checkout_expires_on_its_own',
+    'checkout_not_cancelable',
+    'connector_cap_exceeded',
+    'connector_cap_required',
+    'custom_lora_disabled',
+    'mcp_account_not_allowed',
+    'minor_safety',
+    'public_figure',
+    'real_people_attestation_required',
+    'real_person_rejected',
+    'region_model_unavailable',
+    'safety_policy_blocked',
+    'safety_review_required',
+    'subject_swap_disabled',
+    'uk_prohibited',
+    'unsupported_combination',
+    'unverified_cap_exceeded',
+];
+$assetErrorReasons = enumValues(\SpicyApi\AssetErrorReason::class);
+$reasonOverlap = array_intersect($assetErrorReasons, $nonAssetErrorReasons);
+if ($reasonOverlap !== []) {
+    fwrite(STDERR, '[contract] non-asset error reasons overlap AssetErrorReason: ' . implode(', ', $reasonOverlap) . "\n");
+    exit(1);
+}
+$allErrorReasons = array_merge($assetErrorReasons, $nonAssetErrorReasons);
+sort($allErrorReasons);
+
 // Each set below is a complete list both here and in the contract, which is what makes a
 // value-by-value comparison meaningful; an enum's cases() guarantees a newly added member cannot be
 // missed.
@@ -110,9 +143,9 @@ $checks = [
     // Upload types are refused locally when unknown, so a type the server gains would be refused by
     // the package while the server plainly accepts it.
     'upload content types' => [enumValues(\SpicyApi\UploadContentType::class), enumAfter($live, '    UploadURLRequest:', 'contentType:')],
-    // The asset library's failure reasons: a reason the package does not know still reaches the
-    // caller verbatim, but assetErrorReason() would call it unknown and guidance() would not cover it.
-    'asset error reasons' => [enumValues(\SpicyApi\AssetErrorReason::class), enumAfter($live, '    ErrorEnvelope:', '                reason:', 8000)],
+    // Failure reasons in ErrorEnvelope.data.reason: asset reasons plus explicitly accounted
+    // non-asset reasons must equal the contract list so new values are placed deliberately.
+    'error reasons' => [$allErrorReasons, enumAfter($live, '    ErrorEnvelope:', '                reason:', 8000)],
     // Sorts and sources are refused locally when unknown, for the same reason as upload types.
     'asset list sorts' => [enumValues(\SpicyApi\AssetSort::class), enumAfter($live, 'operationId: listAssets', 'name: sort', 8000)],
     'asset sources' => [enumValues(\SpicyApi\AssetSource::class), enumAfter($live, '    AssetCreateRequest:', 'source:')],

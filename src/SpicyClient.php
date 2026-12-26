@@ -181,6 +181,10 @@ enum UploadContentType: string
     case Text = 'text/plain';
     case Markdown = 'text/markdown';
     case Lora = 'application/octet-stream';
+    case Glb = 'model/gltf-binary';
+    case Fbx = 'model/x-fbx';
+    case Obj = 'model/obj';
+    case Stl = 'model/stl';
 
     /** LoRA weights have a ceiling of their own: 2 GiB, the `bytes` maximum of the request schema. */
     public const MAX_LORA_BYTES = 2 * 1024 * 1024 * 1024;
@@ -210,6 +214,10 @@ enum UploadContentType: string
         'md' => 'text/markdown',
         'markdown' => 'text/markdown',
         'safetensors' => 'application/octet-stream',
+        'glb' => 'model/gltf-binary',
+        'fbx' => 'model/x-fbx',
+        'obj' => 'model/obj',
+        'stl' => 'model/stl',
     ];
 
     public function isImage(): bool
@@ -223,11 +231,18 @@ enum UploadContentType: string
         return $this === self::Lora;
     }
 
-    /** True for the reference document types: neither image, audio, video nor LoRA weights. */
+    /** True for 3D models accepted by retexture, rig, animate and convert endpoints (`mesh_url`). */
+    public function isModel3d(): bool
+    {
+        return str_starts_with($this->value, 'model/');
+    }
+
+    /** True for the reference document types: neither image, audio, video, 3D model nor LoRA weights. */
     public function isDocument(): bool
     {
         return !$this->isImage()
             && !$this->isLora()
+            && !$this->isModel3d()
             && !str_starts_with($this->value, 'video/')
             && !str_starts_with($this->value, 'audio/');
     }
@@ -235,9 +250,9 @@ enum UploadContentType: string
     /**
      * Per-type ceiling, from the `createUploadUrl` description: 10 MiB for
      * images, 90 MiB for supported audio and video, and the same 90 MiB for
-     * documents. Audio and video additionally must be at most 600 seconds,
-     * which only the server can measure. LoRA weights get 2 GiB, which is also
-     * the `bytes` maximum of the request schema.
+     * documents and 3D models. Audio and video additionally must be at most
+     * 600 seconds, which only the server can measure. LoRA weights get 2 GiB,
+     * which is also the `bytes` maximum of the request schema.
      *
      * A LoRA file that size can outlast the default ten-minute upload timeout
      * on an ordinary uplink; raise `uploadTimeoutSeconds` on the client for big
