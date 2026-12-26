@@ -392,6 +392,15 @@ class SpicyApiError extends \RuntimeException
     /** HTTP statuses this client may retry on its own. */
     public const RETRYABLE_STATUSES = [408, 429, 500, 502, 503, 504];
 
+    /**
+     * Business codes that must never be retried automatically even on a
+     * retryable HTTP status.
+     *
+     * 50302 shares HTTP 503, but the original Idempotency-Key is already bound
+     * to the refunded failure; resending it only replays that failure.
+     */
+    public const NON_RETRYABLE_BUSINESS_CODES = [50302];
+
     public function __construct(
         string $message,
         public readonly int $status = 0,
@@ -426,6 +435,11 @@ class SpicyApiError extends \RuntimeException
      */
     public function isRetryable(): bool
     {
+        if ($this->businessCode !== null
+            && in_array($this->businessCode, self::NON_RETRYABLE_BUSINESS_CODES, true)) {
+            return false;
+        }
+
         return in_array($this->status, self::RETRYABLE_STATUSES, true);
     }
 
@@ -595,11 +609,29 @@ interface Transport
 /** ext-curl transport. Preferred: it streams request bodies without buffering. */
 final class CurlTransport implements Transport
 {
-    public function __construct(private readonly float $connectTimeoutSeconds = 10.0)
-    {
+    /**
+     * Persistent handle kept across requests so libcurl reuses TCP connections,
+     * TLS sessions and DNS entries. Per-request options are cleared via
+     * `curl_reset()` before and after every call so headers, bodies and stream
+     * handles never bleed across requests.
+     */
+    private ?\CurlHandle $handle = null;
+
+    public function __construct(
+        private readonly float $connectTimeoutSeconds = 10.0,
+        private readonly int $maxResponseBytes = SpicyClient::MAX_RESPONSE_BYTES,
+    ) {
         if (!extension_loaded('curl')) {
             throw new \RuntimeException('ext-curl is not loaded; use StreamTransport instead');
         }
+        if ($this->maxResponseBytes < 1) {
+            throw new \InvalidArgumentException('maxResponseBytes must be at least 1');
+        }
+    }
+
+    public function __clone(): void
+    {
+        $this->handle = null;
     }
 
     public function send(
@@ -609,15 +641,24 @@ final class CurlTransport implements Transport
         $body,
         float $timeoutSeconds,
     ): HttpResponse {
-        $handle = curl_init();
-        if ($handle === false) {
-            throw new SpicyTransportError('could not initialise a cURL handle');
+        if ($this->handle === null) {
+            $handle = curl_init();
+            if ($handle === false) {
+                throw new SpicyTransportError('could not initialise a cURL handle');
+            }
+            $this->handle = $handle;
         }
+        $handle = $this->handle;
+        curl_reset($handle);
 
         $responseHeaders = [];
+        $bodyChunks = [];
+        $bodyBytes = 0;
+        $responseTooLarge = false;
+        $maxResponseBytes = $this->maxResponseBytes;
+
         $options = [
             CURLOPT_URL => $url,
-            CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CUSTOMREQUEST => $method,
             CURLOPT_TIMEOUT_MS => max(1, (int) round($timeoutSeconds * 1000)),
             CURLOPT_CONNECTTIMEOUT_MS => max(1, (int) round($this->connectTimeoutSeconds * 1000)),
@@ -628,12 +669,34 @@ final class CurlTransport implements Transport
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_HEADERFUNCTION => static function ($_handle, string $line) use (&$responseHeaders): int {
+                if (preg_match('#^HTTP/\d(?:\.\d)?\s+\d{3}#i', $line) === 1) {
+                    $responseHeaders = [];
+
+                    return strlen($line);
+                }
                 $parts = explode(':', $line, 2);
                 if (count($parts) === 2) {
                     $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
                 }
 
                 return strlen($line);
+            },
+            CURLOPT_WRITEFUNCTION => static function ($_handle, string $chunk) use (
+                &$bodyChunks,
+                &$bodyBytes,
+                &$responseTooLarge,
+                $maxResponseBytes,
+            ): int {
+                $length = strlen($chunk);
+                $bodyBytes += $length;
+                if ($bodyBytes > $maxResponseBytes) {
+                    $responseTooLarge = true;
+
+                    return 0;
+                }
+                $bodyChunks[] = $chunk;
+
+                return $length;
             },
         ];
 
@@ -651,25 +714,36 @@ final class CurlTransport implements Transport
         $options[CURLOPT_HTTPHEADER] = $headerLines;
 
         if (is_resource($body)) {
-            // Streaming upload: a 90 MiB video never enters memory.
+            // Streaming upload: a 90 MiB video or 2 GiB LoRA never enters memory.
             $stat = fstat($body);
+            $size = is_array($stat) ? (int) $stat['size'] : -1;
             $options[CURLOPT_UPLOAD] = true;
             $options[CURLOPT_INFILE] = $body;
-            $options[CURLOPT_INFILESIZE] = is_array($stat) ? (int) $stat['size'] : -1;
+            $options[defined('CURLOPT_INFILESIZE_LARGE') ? CURLOPT_INFILESIZE_LARGE : CURLOPT_INFILESIZE] = $size;
         } elseif (is_string($body)) {
             $options[CURLOPT_POSTFIELDS] = $body;
         }
 
-        curl_setopt_array($handle, $options);
-        $raw = curl_exec($handle);
-        $errorNumber = curl_errno($handle);
-        $errorMessage = curl_error($handle);
-        $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
-        // Since PHP 8.0 a curl handle is an object freed when it goes out of scope, curl_close()
-        // is a no-op, and it is deprecated from 8.5. It is not called here; the handle is reclaimed
-        // along with $handle.
+        try {
+            curl_setopt_array($handle, $options);
+            $ok = curl_exec($handle);
+            $errorNumber = curl_errno($handle);
+            $errorMessage = curl_error($handle);
+            $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
+        } finally {
+            // Release per-request closures, headers and stream references immediately while keeping
+            // libcurl's underlying connection, DNS and TLS session caches alive on $this->handle.
+            curl_reset($handle);
+        }
 
-        if ($raw === false || $errorNumber !== 0) {
+        if ($responseTooLarge) {
+            throw new SpicyApiError(
+                sprintf('response exceeded %d bytes', $this->maxResponseBytes),
+                status: $status,
+            );
+        }
+
+        if ($ok === false || $errorNumber !== 0) {
             // 28 is CURLE_OPERATION_TIMEOUTED. It has to be thrown separately from other
             // transport failures because the two mean opposite things to a caller: a timeout means
             // the request may well have arrived and the outcome is unknown, whereas a refused
@@ -693,7 +767,7 @@ final class CurlTransport implements Transport
             ));
         }
 
-        return new HttpResponse($status, $responseHeaders, is_string($raw) ? $raw : '');
+        return new HttpResponse($status, $responseHeaders, implode('', $bodyChunks));
     }
 }
 
@@ -712,6 +786,14 @@ final class CurlTransport implements Transport
  */
 final class StreamTransport implements Transport
 {
+    public function __construct(
+        private readonly int $maxResponseBytes = SpicyClient::MAX_RESPONSE_BYTES,
+    ) {
+        if ($this->maxResponseBytes < 1) {
+            throw new \InvalidArgumentException('maxResponseBytes must be at least 1');
+        }
+    }
+
     public function send(
         string $method,
         string $url,
@@ -769,7 +851,9 @@ final class StreamTransport implements Transport
             if (is_array($wrapperData)) {
                 $responseHeaderLines = $wrapperData;
             }
-            $raw = stream_get_contents($stream);
+            // Read at most one byte past the ceiling so an oversized or runaway response cannot
+            // exhaust PHP's memory_limit.
+            $raw = stream_get_contents($stream, $this->maxResponseBytes + 1);
             fclose($stream);
         }
         if ($raw === false && $responseHeaderLines === []) {
@@ -802,6 +886,13 @@ final class StreamTransport implements Transport
             if (count($parts) === 2) {
                 $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
             }
+        }
+
+        if (is_string($raw) && strlen($raw) > $this->maxResponseBytes) {
+            throw new SpicyApiError(
+                sprintf('response exceeded %d bytes', $this->maxResponseBytes),
+                status: $status,
+            );
         }
 
         return new HttpResponse($status, $responseHeaders, is_string($raw) ? $raw : '');
@@ -852,6 +943,13 @@ final class SpicyClient
      * of a 413.
      */
     public const MAX_REQUEST_BYTES = 2097152;
+
+    /**
+     * Ceiling on any single HTTP response body read by the built-in transports
+     * (8 MiB), matching the sibling SDKs so a misbehaving intermediary cannot
+     * exhaust `memory_limit`.
+     */
+    public const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
     /**
      * The Composer package this client ships as.
@@ -1304,7 +1402,7 @@ final class SpicyClient
                     || $error->retryAfterSeconds <= $pollDeadline - $this->now()) {
                     throw $error;
                 }
-                $this->sleep(min($error->retryAfterSeconds, max(0.0, $deadline - $this->now())));
+                $this->sleep(min($this->positiveJitter($error->retryAfterSeconds), max(0.0, $deadline - $this->now())));
                 continue;
             }
 
@@ -2131,7 +2229,7 @@ final class SpicyClient
 
             $canRetry = $retryable
                 && $attempt < $this->maxRetries
-                && in_array($response->status, SpicyApiError::RETRYABLE_STATUSES, true);
+                && $error->isRetryable();
             if (!$canRetry) {
                 throw $error;
             }
@@ -2181,6 +2279,7 @@ final class SpicyClient
             return new SpicyApiError(
                 sprintf('the response was not a JSON object (HTTP %d)', $response->status),
                 status: $response->status,
+                retryAfterSeconds: self::parseRetryAfter($response->header('Retry-After')),
             );
         }
 
@@ -2246,11 +2345,11 @@ final class SpicyClient
         return $timestamp === false ? null : max(0.0, (float) ($timestamp - time()));
     }
 
-    /** Exponential backoff with jitter, honouring `Retry-After` when the server sent one. */
+    /** Exponential backoff with jitter, honouring `Retry-After` with positive jitter when sent. */
     private function retryDelay(int $attempt, ?float $retryAfterSeconds): float
     {
         if ($retryAfterSeconds !== null) {
-            return min($retryAfterSeconds, $this->maxRetryDelaySeconds);
+            return $this->positiveJitter(min($retryAfterSeconds, $this->maxRetryDelaySeconds));
         }
 
         return min($this->jitter($this->retryBaseDelaySeconds * (2 ** $attempt)), $this->maxRetryDelaySeconds);
@@ -2260,6 +2359,19 @@ final class SpicyClient
     private function jitter(float $seconds): float
     {
         return $seconds * (0.75 + (mt_rand() / mt_getrandmax()) * 0.5);
+    }
+
+    /**
+     * +0% to +20% positive jitter so rate-limited callers do not resume in
+     * lockstep while never waking earlier than the server requested.
+     */
+    private function positiveJitter(float $seconds): float
+    {
+        if ($seconds <= 0.0) {
+            return 0.0;
+        }
+
+        return $seconds * (1.0 + (mt_rand() / mt_getrandmax()) * 0.2);
     }
 
     private function now(): float

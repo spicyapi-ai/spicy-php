@@ -77,6 +77,16 @@ if (str_ends_with($path, '/boom')) {
     return;
 }
 
+// -- Oversized response generator for response-body ceiling tests
+if (str_ends_with($path, '/large')) {
+    $bytes = max(0, (int) ($_GET['bytes'] ?? 0));
+    http_response_code(200);
+    header('Content-Type: application/octet-stream');
+    header('Content-Length: ' . $bytes);
+    echo str_repeat('x', $bytes);
+    return;
+}
+
 // -- Everything else is echoed back
 envelope([
     'method' => $method,

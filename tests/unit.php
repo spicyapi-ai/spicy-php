@@ -243,22 +243,73 @@ catch (SpicyApiError $e) {
     check('retryAfterSeconds parsed', $e->retryAfterSeconds === 600.0);
 }
 
-// A Retry-After within the ceiling is honoured, then retried.
+// A Retry-After within the ceiling is honoured with positive jitter, then retried.
+$sleptRetryAfter = [];
 $t = new FakeTransport([errorEnvelope(429, 429, 'slow', ['retry-after' => '2']), envelope(['total' => 0, 'items' => []])]);
-$client = new SpicyClient(transport: $t, sleeper: $noSleep);
+$client = new SpicyClient(
+    transport: $t,
+    sleeper: static function (float $s) use (&$sleptRetryAfter): void { $sleptRetryAfter[] = $s; },
+);
 $client->listModels();
 check('Retry-After within ceiling is honoured then retried', count($t->calls) === 2);
+check('Retry-After delay includes positive jitter and never wakes early',
+    count($sleptRetryAfter) === 1 && $sleptRetryAfter[0] >= 2.0 && $sleptRetryAfter[0] <= 2.4,
+    json_encode($sleptRetryAfter));
 
-// Three business codes share the 503 status.
-$codes = [503 => 'temporarily unavailable', 50301 => 'no usable deployment', 50302 => 'refunded'];
-foreach ($codes as $code => $needle) {
+// Multiple samples confirm Retry-After jitter is genuinely randomized above the floor.
+$jitterSamples = [];
+for ($i = 0; $i < 12; $i++) {
+    $t = new FakeTransport([errorEnvelope(429, 429, 'slow', ['retry-after' => '2']), envelope(['total' => 0, 'items' => []])]);
+    $client = new SpicyClient(
+        transport: $t,
+        sleeper: static function (float $s) use (&$jitterSamples): void { $jitterSamples[] = $s; },
+    );
+    $client->listModels();
+}
+check('Retry-After positive jitter stays in [2.0, 2.4] and varies across samples',
+    count($jitterSamples) === 12
+    && min($jitterSamples) >= 2.0
+    && max($jitterSamples) <= 2.4
+    && count(array_unique(array_map(static fn (float $s): string => sprintf('%.6f', $s), $jitterSamples))) > 1,
+    json_encode($jitterSamples));
+
+// HTTP-date Retry-After is also honoured with positive jitter.
+$httpDateSlept = [];
+$httpDate = gmdate('D, d M Y H:i:s', time() + 3) . ' GMT';
+$t = new FakeTransport([errorEnvelope(429, 429, 'slow', ['retry-after' => $httpDate]), envelope(['total' => 0, 'items' => []])]);
+$client = new SpicyClient(
+    transport: $t,
+    sleeper: static function (float $s) use (&$httpDateSlept): void { $httpDateSlept[] = $s; },
+);
+$client->listModels();
+check('HTTP-date Retry-After is honoured with positive jitter',
+    count($t->calls) === 2 && count($httpDateSlept) === 1 && $httpDateSlept[0] >= 1.0 && $httpDateSlept[0] <= 5.0,
+    json_encode($httpDateSlept));
+
+// Three business codes share the 503 status. 503 and 50301 are retryable; 50302 is never retried.
+$codes = [503 => ['temporarily unavailable', 3, true], 50301 => ['no usable deployment', 3, true], 50302 => ['refunded', 1, false]];
+foreach ($codes as $code => [$needle, $expectedCalls, $expectedRetryable]) {
     $t = new FakeTransport([errorEnvelope(503, $code, 'unavailable'), errorEnvelope(503, $code, 'unavailable'), errorEnvelope(503, $code, 'unavailable')]);
     $client = new SpicyClient(transport: $t, sleeper: $noSleep);
     try { $client->getTask('task_1'); check("503/$code raises", false); }
     catch (SpicyApiError $e) {
         check("503/$code keeps its business code", $e->status === 503 && $e->businessCode === $code);
+        check("503/$code isRetryable() matches contract", $e->isRetryable() === $expectedRetryable);
+        check("503/$code attempt count matches contract", count($t->calls) === $expectedCalls, 'calls=' . count($t->calls));
         check("503/$code guidance is code-specific", stripos($e->guidance(), $needle) !== false, $e->guidance());
     }
+}
+// Even with an Idempotency-Key, createTask must never retry 50302 under the spent key.
+$t = new FakeTransport([errorEnvelope(503, 50302, 'refunded'), envelope($created, status: 202)]);
+$client = new SpicyClient(transport: $t, sleeper: $noSleep);
+try { $client->createTask(model: 'm', input: ['a' => 1], idempotencyKey: 'k-50302'); check('createTask with key does NOT retry 50302', false); }
+catch (SpicyApiError $e) {
+    check('createTask with key does NOT retry 50302', $e->businessCode === 50302 && count($t->calls) === 1, 'calls=' . count($t->calls));
+}
+check('default response size ceiling is 8 MiB', SpicyClient::MAX_RESPONSE_BYTES === 8 * 1024 * 1024);
+foreach (['CurlTransport' => static fn () => new CurlTransport(maxResponseBytes: 0), 'StreamTransport' => static fn () => new StreamTransport(maxResponseBytes: 0)] as $label => $factory) {
+    try { $factory(); check("$label rejects maxResponseBytes < 1", false); }
+    catch (InvalidArgumentException) { check("$label rejects maxResponseBytes < 1", true); }
 }
 $t = new FakeTransport([errorEnvelope(400, 40003, 'mismatch')]);
 try { (new SpicyClient(transport: $t, sleeper: $noSleep))->commitUploadedFile('fil_1'); }
@@ -1023,7 +1074,8 @@ $client = new SpicyClient(transport: $t, requestTimeoutSeconds: 2.0,
     sleeper: static function (float $s) use (&$slept): void { $slept[] = $s; });
 $final = $client->waitForTerminal('t');
 check('a wait survives a Retry-After longer than one poll', $final['state'] === 'succeeded' && count($t->calls) === 2);
-check('the wait honoured that Retry-After', in_array(3.0, $slept, true), json_encode($slept));
+check('the wait honoured that Retry-After with positive jitter',
+    count($slept) === 1 && $slept[0] >= 3.0 && $slept[0] <= 3.6, json_encode($slept));
 $t = new FakeTransport([errorEnvelope(404, 404, 'not found')]);
 try { (new SpicyClient(transport: $t, sleeper: $noSleep))->waitForTerminal('t'); check('a 404 still ends the wait', false); }
 catch (SpicyTimeoutError $e) { check('a 404 still ends the wait', false, 'it became a timeout'); }

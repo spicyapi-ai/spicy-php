@@ -192,6 +192,107 @@ check('Content-Length was set from the stream', (string) ($sentHeaders['content-
 check('Expect: 100-continue suppressed', !isset($sentHeaders['expect']));
 unlink($tmp);
 
+/* Persistent CurlHandle reuse and clean per-request reset */
+echo "CurlTransport handle reuse and reset\n";
+$reusedTransport = new CurlTransport();
+$handleProp = new ReflectionProperty(CurlTransport::class, 'handle');
+$handleProp->setAccessible(true);
+$r1 = $reusedTransport->send('POST', "http://127.0.0.1:{$port}/api/v1/echo-post", ['X-Only-First' => 'yes', 'Content-Type' => 'application/json'], '{"hello":"world"}', 5.0);
+$handleAfterPost = $handleProp->getValue($reusedTransport);
+$r2 = $reusedTransport->send('GET', "http://127.0.0.1:{$port}/api/v1/echo-get", [], null, 5.0);
+$handleAfterGet = $handleProp->getValue($reusedTransport);
+check('CurlTransport reuses the exact same CurlHandle across requests',
+    $handleAfterPost instanceof \CurlHandle && $handleAfterPost === $handleAfterGet);
+$d2 = json_decode($r2->body, true)['data'] ?? [];
+check('GET after POST does not inherit POST method, body or headers',
+    ($d2['method'] ?? '') === 'GET' && ($d2['body'] ?? null) === '' && !isset($d2['headers']['x-only-first']),
+    json_encode($d2));
+$clonedTransport = clone $reusedTransport;
+check('cloning CurlTransport detaches the CurlHandle', $handleProp->getValue($clonedTransport) === null);
+
+// Streaming PUT upload followed by a plain GET on the same persistent handle must not retain UPLOAD mode.
+$streamTmp = tempnam(sys_get_temp_dir(), 'spicyreuse');
+file_put_contents($streamTmp, 'small upload payload');
+$streamFp = fopen($streamTmp, 'rb');
+$rPut = $reusedTransport->send('PUT', "http://127.0.0.1:{$port}/storage/reuse", ['Content-Type' => 'text/plain'], $streamFp, 5.0);
+fclose($streamFp);
+unlink($streamTmp);
+$rAfterPut = $reusedTransport->send('GET', "http://127.0.0.1:{$port}/api/v1/after-put", [], null, 5.0);
+$dAfterPut = json_decode($rAfterPut->body, true)['data'] ?? [];
+check('GET after streaming PUT succeeds on the same reused handle',
+    $rPut->status === 200 && $rAfterPut->status === 200
+    && ($dAfterPut['method'] ?? '') === 'GET' && ($dAfterPut['body'] ?? null) === ''
+    && $handleProp->getValue($reusedTransport) === $handleAfterPost,
+    json_encode($dAfterPut));
+
+// Prove genuine TCP Keep-Alive connection reuse across two HTTP/1.1 requests on a single CurlTransport.
+$kaCode = <<<'PHP'
+$srv = stream_socket_server('tcp://127.0.0.1:0', $e, $s);
+if ($srv === false) { exit(1); }
+echo stream_socket_get_name($srv, false) . "\n";
+flush();
+$accepts = 0;
+$served = 0;
+$deadline = microtime(true) + 5.0;
+while ($served < 2 && microtime(true) < $deadline) {
+    $conn = @stream_socket_accept($srv, 2.0);
+    if ($conn === false) { break; }
+    $accepts++;
+    $peer = (string) stream_socket_get_name($conn, true);
+    stream_set_timeout($conn, 2);
+    while ($served < 2) {
+        $req = '';
+        while (!str_contains($req, "\r\n\r\n")) {
+            $chunk = fread($conn, 4096);
+            if ($chunk === '' || $chunk === false) { break 2; }
+            $req .= $chunk;
+        }
+        $served++;
+        $body = json_encode(['seq' => $served, 'accepts' => $accepts, 'peer' => $peer]);
+        fwrite($conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: " . strlen($body) . "\r\n\r\n" . $body);
+    }
+    fclose($conn);
+}
+fclose($srv);
+PHP;
+$kaProc = proc_open(
+    [PHP_BINARY, '-r', $kaCode],
+    [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']],
+    $kaPipes
+);
+if (is_resource($kaProc)) {
+    $kaAddr = trim((string) fgets($kaPipes[1]));
+    fclose($kaPipes[1]);
+    $kaTransport = new CurlTransport();
+    $ka1 = json_decode($kaTransport->send('GET', "http://{$kaAddr}/one", [], null, 5.0)->body, true);
+    $ka2 = json_decode($kaTransport->send('GET', "http://{$kaAddr}/two", [], null, 5.0)->body, true);
+    @proc_close($kaProc);
+    check('CurlTransport reuses the underlying TCP connection (Keep-Alive)',
+        ($ka1['accepts'] ?? 0) === 1
+        && ($ka2['accepts'] ?? 0) === 1
+        && ($ka1['peer'] ?? '') !== ''
+        && ($ka1['peer'] ?? '') === ($ka2['peer'] ?? ''),
+        json_encode([$ka1, $ka2]));
+} else {
+    check('CurlTransport keep-alive loopback server started', false);
+}
+
+/* Response body size ceiling (both transports) */
+echo "response size cap\n";
+foreach (['CurlTransport' => new CurlTransport(maxResponseBytes: 1024), 'StreamTransport' => new StreamTransport(maxResponseBytes: 1024)] as $name => $capped) {
+    $okResp = $capped->send('GET', "http://127.0.0.1:{$port}/api/v1/large?bytes=1024", [], null, 5.0);
+    check("$name allows response exactly at the ceiling", $okResp->status === 200 && strlen($okResp->body) === 1024);
+    try {
+        $capped->send('GET', "http://127.0.0.1:{$port}/api/v1/large?bytes=65536", [], null, 5.0);
+        check("$name aborts response over ceiling", false);
+    } catch (SpicyApiError $e) {
+        check("$name aborts response over ceiling", str_contains($e->getMessage(), 'exceeded 1024 bytes'), $e->getMessage());
+    }
+    // Reusing the same transport after an aborted oversized response still works cleanly.
+    $afterCap = $capped->send('GET', "http://127.0.0.1:{$port}/api/v1/large?bytes=64", [], null, 5.0);
+    check("$name remains usable after aborting an oversized response", $afterCap->status === 200 && strlen($afterCap->body) === 64);
+}
+
 /* baseUrl validation */
 echo "baseUrl validation\n";
 foreach ([
