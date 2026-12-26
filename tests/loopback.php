@@ -277,6 +277,219 @@ if (is_resource($kaProc)) {
     check('CurlTransport keep-alive loopback server started', false);
 }
 
+// Regression PHP-1: a non-idempotent POST without Idempotency-Key must never be silently resent by
+// libcurl when the server reads the request and drops the connection before writing response bytes.
+$php1Code = <<<'PHP'
+$srv = stream_socket_server('tcp://127.0.0.1:0', $e, $s);
+if ($srv === false) { exit(1); }
+stream_set_blocking($srv, false);
+echo stream_socket_get_name($srv, false) . "\n";
+flush();
+
+$conns = [];
+$postCount = 0;
+$deadline = microtime(true) + 5.0;
+
+$readHttpRequest = static function ($conn): ?array {
+    stream_set_blocking($conn, true);
+    stream_set_timeout($conn, 2);
+    $raw = '';
+    while (!str_contains($raw, "\r\n\r\n")) {
+        $chunk = fread($conn, 4096);
+        if ($chunk === '' || $chunk === false) { return null; }
+        $raw .= $chunk;
+    }
+    [$head, $rest] = explode("\r\n\r\n", $raw, 2);
+    $contentLength = 0;
+    if (preg_match('/^content-length:\s*(\d+)/mi', $head, $m) === 1) {
+        $contentLength = (int) $m[1];
+    }
+    while (strlen($rest) < $contentLength) {
+        $chunk = fread($conn, $contentLength - strlen($rest));
+        if ($chunk === '' || $chunk === false) { break; }
+        $rest .= $chunk;
+    }
+    $firstLine = strtok($head, "\r\n") ?: '';
+    $parts = explode(' ', $firstLine);
+    return ['method' => strtoupper($parts[0] ?? ''), 'path' => $parts[1] ?? '', 'body' => $rest];
+};
+
+while (microtime(true) < $deadline) {
+    $read = array_merge([$srv], $conns);
+    $write = null;
+    $except = null;
+    $ready = @stream_select($read, $write, $except, 0, 100_000);
+    if ($ready === false || $ready === 0) {
+        if ($postCount > 0 && $conns === []) { break; }
+        continue;
+    }
+    foreach ($read as $sock) {
+        if ($sock === $srv) {
+            $accepted = @stream_socket_accept($srv, 0);
+            if ($accepted !== false) {
+                $conns[(int) $accepted] = $accepted;
+            }
+            continue;
+        }
+        $req = $readHttpRequest($sock);
+        if ($req === null) {
+            unset($conns[(int) $sock]);
+            @fclose($sock);
+            continue;
+        }
+        if ($req['method'] === 'GET') {
+            $body = json_encode(['code' => 200, 'msg' => 'success', 'request_id' => 'r1', 'data' => ['available' => '1.0']]);
+            fwrite($sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: " . strlen($body) . "\r\n\r\n" . $body);
+            continue;
+        }
+        $postCount++;
+        if ($postCount === 1) {
+            // Drop immediately after reading the full POST without sending any response bytes.
+            unset($conns[(int) $sock]);
+            @fclose($sock);
+            // Wait briefly for any silent libcurl retry on a second connection.
+            $deadline = min($deadline, microtime(true) + 0.4);
+            continue;
+        }
+        $body = json_encode(['code' => 200, 'msg' => 'success', 'request_id' => 'r2', 'data' => ['taskId' => 'dup_task', 'state' => 'queued']]);
+        fwrite($sock, "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " . strlen($body) . "\r\n\r\n" . $body);
+        unset($conns[(int) $sock]);
+        @fclose($sock);
+        $deadline = 0;
+    }
+}
+foreach ($conns as $c) { @fclose($c); }
+@fclose($srv);
+echo "POST_COUNT={$postCount}\n";
+PHP;
+$php1Proc = proc_open(
+    [PHP_BINARY, '-r', $php1Code],
+    [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']],
+    $php1Pipes
+);
+if (is_resource($php1Proc)) {
+    $php1Addr = trim((string) fgets($php1Pipes[1]));
+    $php1Transport = new CurlTransport();
+    $php1Client = new SpicyClient(
+        baseUrl: "http://{$php1Addr}/api/v1",
+        transport: $php1Transport,
+        maxRetries: 0,
+        sleeper: static fn (float $s) => null,
+    );
+    // Warm up the persistent handle with a keep-alive GET.
+    $warm = $php1Client->getBalance();
+    check('PHP-1 warmup GET establishes idle connection', ($warm['available'] ?? '') === '1.0');
+    $php1Threw = false;
+    try {
+        $php1Client->createTask(model: 'm', input: ['prompt' => 'p']);
+    } catch (\SpicyApi\SpicyTransportError) {
+        $php1Threw = true;
+    }
+    $php1Summary = trim((string) stream_get_contents($php1Pipes[1]));
+    fclose($php1Pipes[1]);
+    @proc_close($php1Proc);
+    check('PHP-1 non-idempotent createTask without Idempotency-Key fails instead of silently resending',
+        $php1Threw && $php1Summary === 'POST_COUNT=1',
+        "threw=" . ($php1Threw ? 'yes' : 'no') . " summary={$php1Summary}");
+} else {
+    check('PHP-1 loopback server started', false);
+}
+
+// Regression PHP-2: a streamed file upload (resource body) must open a fresh connection instead of
+// hitting a dead pooled keep-alive socket and failing with libcurl error 65 (rewind failed).
+$php2Code = <<<'PHP'
+$srv = stream_socket_server('tcp://127.0.0.1:0', $e, $s);
+if ($srv === false) { exit(1); }
+stream_set_blocking($srv, false);
+echo stream_socket_get_name($srv, false) . "\n";
+flush();
+
+$warmConn = null;
+$done = false;
+$deadline = microtime(true) + 5.0;
+
+while (!$done && microtime(true) < $deadline) {
+    $read = $warmConn !== null ? [$srv, $warmConn] : [$srv];
+    $write = null;
+    $except = null;
+    $ready = @stream_select($read, $write, $except, 0, 100_000);
+    if ($ready === false || $ready === 0) { continue; }
+    foreach ($read as $sock) {
+        if ($sock === $warmConn) {
+            // Any second request reusing the warmed connection hits an immediate disconnect.
+            @fread($sock, 4096);
+            @fclose($sock);
+            $warmConn = null;
+            continue;
+        }
+        $conn = @stream_socket_accept($srv, 0);
+        if ($conn === false) { continue; }
+        stream_set_blocking($conn, true);
+        stream_set_timeout($conn, 3);
+        $raw = '';
+        while (!str_contains($raw, "\r\n\r\n")) {
+            $chunk = fread($conn, 4096);
+            if ($chunk === '' || $chunk === false) { break; }
+            $raw .= $chunk;
+        }
+        [$head, $rest] = array_pad(explode("\r\n\r\n", $raw, 2), 2, '');
+        if (str_starts_with($head, 'GET ')) {
+            $body = '{"ok":true}';
+            fwrite($conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: " . strlen($body) . "\r\n\r\n" . $body);
+            $warmConn = $conn;
+            continue;
+        }
+        $contentLength = 0;
+        if (preg_match('/^content-length:\s*(\d+)/mi', $head, $m) === 1) {
+            $contentLength = (int) $m[1];
+        }
+        while (strlen($rest) < $contentLength) {
+            $chunk = fread($conn, min(65536, $contentLength - strlen($rest)));
+            if ($chunk === '' || $chunk === false) { break; }
+            $rest .= $chunk;
+        }
+        $resp = json_encode(['bytes' => strlen($rest), 'sha256' => hash('sha256', $rest)]);
+        fwrite($conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " . strlen($resp) . "\r\n\r\n" . $resp);
+        fclose($conn);
+        $done = true;
+    }
+}
+if ($warmConn !== null) { @fclose($warmConn); }
+@fclose($srv);
+PHP;
+$php2Proc = proc_open(
+    [PHP_BINARY, '-r', $php2Code],
+    [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']],
+    $php2Pipes
+);
+if (is_resource($php2Proc)) {
+    $php2Addr = trim((string) fgets($php2Pipes[1]));
+    fclose($php2Pipes[1]);
+    $php2Transport = new CurlTransport();
+    $warmResp = $php2Transport->send('GET', "http://{$php2Addr}/warmup", [], null, 5.0);
+    $uploadData = random_bytes(300_000);
+    $uploadTmp = tempnam(sys_get_temp_dir(), 'spicyphp2');
+    file_put_contents($uploadTmp, $uploadData);
+    $uploadFp = fopen($uploadTmp, 'rb');
+    try {
+        $putResp = $php2Transport->send('PUT', "http://{$php2Addr}/upload", ['Content-Type' => 'application/octet-stream'], $uploadFp, 5.0);
+        $putJson = json_decode($putResp->body, true);
+        check('PHP-2 streamed resource upload uses a fresh connection and avoids curl error 65',
+            $warmResp->status === 200 && $putResp->status === 200
+            && ($putJson['bytes'] ?? 0) === strlen($uploadData)
+            && ($putJson['sha256'] ?? '') === hash('sha256', $uploadData),
+            $putResp->body);
+    } catch (Throwable $e) {
+        check('PHP-2 streamed resource upload uses a fresh connection and avoids curl error 65', false, $e->getMessage());
+    } finally {
+        fclose($uploadFp);
+        unlink($uploadTmp);
+        @proc_close($php2Proc);
+    }
+} else {
+    check('PHP-2 loopback server started', false);
+}
+
 /* Response body size ceiling (both transports) */
 echo "response size cap\n";
 foreach (['CurlTransport' => new CurlTransport(maxResponseBytes: 1024), 'StreamTransport' => new StreamTransport(maxResponseBytes: 1024)] as $name => $capped) {

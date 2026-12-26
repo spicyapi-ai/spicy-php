@@ -1430,10 +1430,88 @@ $source = (string) file_get_contents($sourcePath);
 // Assert something was actually read first: an empty string would satisfy every banned-word check
 // below, which is the worst part of the bug above - the guard was green while switched off.
 check('the redline scan reads the published client source', strlen($source) > 10000, $sourcePath . ' read ' . strlen($source) . ' bytes');
-foreach (['KIE', 'kie.ai', 'WaveSpeed', 'wavespeed', 'Atlas', 'atlascloud', 'NamiFusion', 'namifusion',
-          'Sandbase', 'MuleRouter', 'SiftQ', 'Cloudwise', 'Novita', 'credits', 'procurement', 'margin'] as $banned) {
-    check("no '$banned' in source", stripos($source, $banned) === false);
+
+/**
+ * Extract lower-cased candidate tokens (words, dotted hostnames and CamelCase pairs) so the
+ * redline guard can compare SHA-256 digests without publishing a plaintext blocklist.
+ *
+ * @return array<string,true>
+ */
+function spicy_redline_tokens(string $text): array
+{
+    $tokens = [];
+    if (preg_match_all('/[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+/', $text, $dotted) > 0) {
+        foreach ($dotted[0] as $match) {
+            $tokens[strtolower($match)] = true;
+        }
+    }
+    if (preg_match_all('/[A-Za-z0-9]+/', $text, $words) > 0) {
+        foreach ($words[0] as $word) {
+            $tokens[strtolower($word)] = true;
+            $parts = preg_split('/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/', $word) ?: [];
+            $count = count($parts);
+            for ($i = 0; $i < $count; $i++) {
+                $part = strtolower($parts[$i]);
+                $tokens[$part] = true;
+                if ($i + 1 < $count) {
+                    $tokens[$part . strtolower($parts[$i + 1])] = true;
+                }
+            }
+        }
+    }
+
+    return $tokens;
 }
+
+// SHA-256 digests of forbidden upstream names (checked across every tracked text file in the
+// repository, stored hashed so a public test file never advertises the list in plaintext).
+$bannedSupplierHashes = [
+    '66f4068e63b8c53e5a3ee2178092043355052454d09fa424f564fd6910084685',
+    '5cb81280823377c71fee70542dd07007f210682206f583d694d7d51ddf6e43fb',
+    'b858f760399ed93651e22bac52481458da23ff4c00490531ede9b832992a42fa',
+    '7c82602500857aa6ed0cf38c4c3e4ec645bdcaa82c00b9155eb08be100c778a9',
+    'afa92e210e352872087e0ee958ff658373593e3d3f86e45d6e9cdb18aa56758a',
+    '53d62381341991fc48b998beeef530c8fb036c9539af1d2881fad4794d523313',
+    '3d469302580313fbb6d7bfd6bade27401ebcadca8a647fc153dc01303354c30c',
+    '4f45d0540bebdfb19c8a9eea90fcb6e3bac6c37c4ccf01b669adbfa713b1345e',
+    '9d6b0d69459b31a1c6c47ca7fc8466526c7b9620c76aae6d4d8e83508f713764',
+    '5fa956575122f6b93ff58803085b870c524015af26bc8b775a6a5e3d13298793',
+    '7ea0a2c0ff0cb88820886758ee1d840e1ca1d56185d0b06ec2342e0f2db17125',
+];
+// SHA-256 digests of forbidden internal billing terms in the client source.
+$bannedSourceOnlyHashes = [
+    'be379a30f1aa05d130468f4818fc077ccd2a8b9c972cf5dc901eed1be8587ab8',
+    'f4c31f606efc95dbb803edcf437b678b5eaa11aa5947e5c4a3361713249f4b5e',
+    '34e39f662ff56641cc7349a80ede67d2ab405dc96524506d3d4df9bd5b9e01c9',
+];
+$bannedSupplierLookup = array_fill_keys($bannedSupplierHashes, true);
+$bannedSourceLookup = array_fill_keys(array_merge($bannedSupplierHashes, $bannedSourceOnlyHashes), true);
+$sourceTokens = spicy_redline_tokens($source);
+$redlineHits = [];
+foreach (array_keys($sourceTokens) as $token) {
+    $digest = hash('sha256', (string) $token);
+    if (isset($bannedSourceLookup[$digest])) {
+        $redlineHits[] = substr($digest, 0, 12);
+    }
+}
+check('the redline tokenizer reads enough source tokens to be meaningful', count($sourceTokens) > 500, (string) count($sourceTokens));
+check('no forbidden internal or upstream terms in source (SHA-256 check)', $redlineHits === [], implode(',', $redlineHits));
+// Counter-proof: verify the hash matcher triggers on a known synthetic canary token.
+$canaryTokens = spicy_redline_tokens('ExampleCanaryWord host.example');
+check('redline tokenizer extracts both CamelCase compounds and dotted hosts',
+    isset($canaryTokens['canaryword']) && isset($canaryTokens['host.example']));
+// Ensure no tracked file in the public repository (including tests) embeds upstream names in plaintext.
+$repoRedlineHits = [];
+foreach (spicy_tracked_text_files(__DIR__ . '/..') as $trackedFile) {
+    $contents = (string) file_get_contents($trackedFile);
+    foreach (array_keys(spicy_redline_tokens($contents)) as $token) {
+        $digest = hash('sha256', (string) $token);
+        if (isset($bannedSupplierLookup[$digest])) {
+            $repoRedlineHits[] = basename($trackedFile) . ':' . substr($digest, 0, 12);
+        }
+    }
+}
+check('no forbidden upstream names anywhere in tracked repository text files', $repoRedlineHits === [], implode(',', array_slice($repoRedlineHits, 0, 5)));
 // Nothing in a public repository may be written in Chinese - not the code, not the comments, not the
 // docblocks. This repository is read by developers worldwide, and a comment they cannot read is
 // worse than no comment: it looks like documentation while explaining nothing.

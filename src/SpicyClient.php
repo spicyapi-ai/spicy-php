@@ -708,10 +708,22 @@ final class CurlTransport implements Transport
         // and a good many object-storage endpoints never answer it, costing a wasted second on
         // every upload. An empty value after the colon is curl's convention for "remove this
         // header", not for sending an empty one.
-        if (!array_key_exists('expect', array_change_key_case($headers, CASE_LOWER))) {
+        $lowerHeaders = array_change_key_case($headers, CASE_LOWER);
+        if (!array_key_exists('expect', $lowerHeaders)) {
             $headerLines[] = 'Expect:';
         }
         $options[CURLOPT_HTTPHEADER] = $headerLines;
+
+        // libcurl silently resends a request on a new socket if a reused keep-alive connection
+        // closes before any response bytes arrive, regardless of HTTP method and without being able
+        // to rewind a PHP stream handle (CURLE_SEND_FAIL_REWIND, error 65). Force a fresh
+        // connection for non-idempotent requests without an Idempotency-Key and for streamed
+        // resource uploads.
+        $resendSafe = in_array(strtoupper($method), ['GET', 'HEAD', 'OPTIONS'], true)
+            || array_key_exists('idempotency-key', $lowerHeaders);
+        if (!$resendSafe || is_resource($body)) {
+            $options[CURLOPT_FRESH_CONNECT] = true;
+        }
 
         if (is_resource($body)) {
             // Streaming upload: a 90 MiB video or 2 GiB LoRA never enters memory.
