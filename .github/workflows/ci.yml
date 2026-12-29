@@ -1,7 +1,10 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,14 +25,16 @@ jobs:
         # package claims to support.
         php-version: ["8.1", "8.3", "8.4"]
     steps:
-      - uses: actions/checkout@v6
-      - uses: shivammathur/setup-php@v2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2
         with:
           php-version: ${{ matrix.php-version }}
           extensions: json, hash, curl
           coverage: none
       - name: Syntax
-        run: find src tests examples -name '*.php' -print0 | xargs -0 -n1 php -l
+        run: find src tests examples scripts -name '*.php' -print0 | xargs -0 -n1 php -l
       - name: Tests
         run: php tests/run.php
       - name: Contract drift

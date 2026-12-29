@@ -162,6 +162,133 @@ $quote = $client->quote('m', ['prompt' => 'p']);
 check('quote returns data unwrapped', $quote['quoteId'] === 'q_1' && $quote['estimatedCost'] === '0.043200000');
 check('quote posts to /jobs/quote', $t->calls[0]['url'] === 'https://api.spicyapi.ai/api/v1/jobs/quote' && $t->calls[0]['method'] === 'POST');
 
+// Exercise price and failure boundaries with a transport that cannot contact the network.
+(function (array $quoteData, Closure $noSleep): void {
+    $key = (string) getenv('SPICY_API_KEY');
+    $rejection = new HttpResponse(401, [], json_encode([
+        'code' => 40101, 'msg' => "Rejected Bearer $key", 'request_id' => "r-$key",
+        'data' => ['reason' => "invalid-$key"],
+    ], JSON_THROW_ON_ERROR));
+    $transport = new FakeTransport([$rejection]);
+    $client = new SpicyClient(transport: $transport, sleeper: $noSleep);
+    try {
+        $client->getTask('t');
+        check('401 raises a typed error', false);
+    } catch (SpicyApiError $error) {
+        check('401 keeps the status and business code', $error->status === 401 && $error->businessCode === 40101);
+        check('401 removes the key from the entire diagnostic', !str_contains($error->describe(), $key)
+            && str_contains($error->getMessage(), 'Rejected') && str_starts_with($error->requestId, 'r-')
+            && str_starts_with((string) $error->reason, 'invalid-'));
+    }
+
+    $transport = new FakeTransport([new HttpResponse(502, ['retry-after' => '90'], "gateway error $key")]);
+    $client = new SpicyClient(transport: $transport, sleeper: $noSleep);
+    try {
+        $client->getTask('t');
+        check('502 raises a typed error', false);
+    } catch (SpicyApiError $error) {
+        check('non-JSON 502 preserves Retry-After without printing the body', $error->status === 502
+            && $error->businessCode === null && $error->retryAfterSeconds === 90.0
+            && !str_contains($error->describe(), $key) && count($transport->calls) === 1);
+    }
+
+    foreach ([
+        new SpicyTimeoutError("Read timed out $key", 't'),
+        new SpicyTransportError("Network error $key"),
+        new SpicyTransportError("Network error", requestId: "r-$key", reason: "bad-$key"),
+    ] as $failure) {
+        $transport = new FakeTransport([$failure]);
+        $client = new SpicyClient(transport: $transport, sleeper: $noSleep);
+        try {
+            $client->createTask('m', ['prompt' => 'studio']);
+            check('unconfirmed submission reports transport failure', false);
+        } catch (SpicyApiError $error) {
+            check($failure::class . ' stays typed and safe without a second submission',
+                $error::class === $failure::class && !str_contains($error->describe(), $key)
+                && count($transport->calls) === 1
+                && (!$error instanceof SpicyTimeoutError || $error->taskId === 't'));
+        }
+    }
+
+    $missing = new HttpResponse(200, [], json_encode(['code' => 200, 'request_id' => "r-$key"], JSON_THROW_ON_ERROR));
+    $client = new SpicyClient(transport: new FakeTransport([$missing]));
+    try {
+        $client->getTask('t');
+        check('missing success payload rejected', false);
+    } catch (SpicyApiError $error) {
+        check('missing success payload preserves a safe request ID', $error->status === 200
+            && str_starts_with($error->requestId, 'r-') && !str_contains($error->describe(), $key));
+    }
+
+    foreach (['currency' => 'EUR', 'estimatedCost' => 1.5, 'maxCharge' => '-1',
+              'expectedCharge' => '1e-3', 'quoteId' => '   '] as $field => $bad) {
+        $transport = new FakeTransport([envelope([$field => $bad] + $quoteData)]);
+        $client = new SpicyClient(transport: $transport, sleeper: $noSleep);
+        try {
+            $client->quote('m', ['prompt' => 'studio']);
+            check("invalid quote field $field rejected", false);
+        } catch (SpicyApiError $error) {
+            check("invalid quote field $field rejected", str_contains($error->getMessage(), 'USD')
+                && count($transport->calls) === 1);
+        }
+    }
+
+    $transport = new FakeTransport([]);
+    $client = new SpicyClient(transport: $transport, sleeper: $noSleep);
+    foreach (['', 'NaN', '+2', '-1', '1e-9', '1.', '.5', "1\n", '0.0000000001'] as $index => $bad) {
+        try {
+            $client->createTask('m', [], expectedCost: $bad);
+            check("invalid expectedCost case $index rejected", false);
+        } catch (InvalidArgumentException $error) {
+            check("invalid expectedCost case $index rejected before HTTP", $transport->calls === []
+                && str_contains($error->getMessage(), 'expectedCost'));
+        }
+    }
+    try {
+        $client->createTask('m', [], quoteId: ' ');
+        check('empty quote ID rejected', false);
+    } catch (InvalidArgumentException $error) {
+        check('empty quote ID rejected before HTTP', $transport->calls === [] && str_contains($error->getMessage(), 'quoteId'));
+    }
+
+    $transport = new FakeTransport([envelope(['taskId' => 't', 'state' => 'queued'], status: 202)]);
+    $client = new SpicyClient(transport: $transport, sleeper: $noSleep);
+    $client->createTask('m', [], quoteId: 'q', expectedCost: '0.000000001', waitSeconds: 0, retentionSeconds: 0);
+    $sent = $transport->calls[0];
+    $payload = json_decode($sent['body'], true, flags: JSON_THROW_ON_ERROR);
+    check('nano USD is sent exactly alongside the signed quote',
+        $payload['expectedCost'] === '0.000000001' && $payload['quoteId'] === 'q');
+    check('zero wait and retention are both explicit', str_ends_with($sent['url'], '?wait=0')
+        && $sent['headers']['X-Spicy-Retention'] === '0');
+
+    $transport = new FakeTransport([envelope(['taskId' => 't', 'state' => 'canceled'])]);
+    $client = new SpicyClient(baseUrl: '  http://127.0.0.2:8800/proxy/api/v1/// ', transport: $transport);
+    $client->getTask('a/b &+?');
+    check('polling preserves the prefix and encodes the task ID once',
+        $transport->calls[0]['url'] === 'http://127.0.0.2:8800/proxy/api/v1/jobs/recordInfo?taskId=a%2Fb+%26%2B%3F');
+
+    foreach (['http://127.example.test', 'http://127.0.0.1.example.test', "https://$key@example.test",
+        "https://example.test/?key=$key", "https://example.test/#$key"] as $index => $base) {
+        try {
+            new SpicyClient(baseUrl: $base, transport: $transport);
+            check("invalid base URL case $index rejected", false);
+        } catch (InvalidArgumentException $error) {
+            check("invalid base URL case $index rejected without echoing input", !str_contains($error->getMessage(), $key));
+        }
+    }
+
+    $raw = '{"data":{"taskId":"t"},"request_id":"delivery-1"}';
+    $signed = SpicyWebhook::computeSignature('t', '940', $raw, 'fixture');
+    $delivery = SpicyWebhook::verify($raw, '940', $signed, 2, 'fixture', toleranceSeconds: 60, now: 1000);
+    check('webhook at the exact time boundary is accepted', $delivery->taskId === 't');
+    try {
+        SpicyWebhook::verify($raw, '940', $signed, 2, 'fixture', toleranceSeconds: 60, now: 1001);
+        check('webhook one second outside the window rejected', false);
+    } catch (SpicyWebhookError $error) {
+        check('webhook one second outside the window rejected', $error->reason === 'stale_timestamp');
+    }
+})($quoteData, $noSleep);
+
 /* -- 4. Task creation ------------------------------------------------ */
 echo "task creation\n";
 $created = ['taskId' => 'task_1', 'state' => 'queued', 'estimatedCost' => '0.0432', 'deadlineAt' => '2026-09-20T01:00:00Z'];

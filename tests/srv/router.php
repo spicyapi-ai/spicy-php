@@ -87,8 +87,15 @@ if (str_ends_with($path, '/large')) {
     return;
 }
 
-// -- Everything else is echoed back
-envelope([
+// Supply a valid price alongside the recorded POST for the quote round trip.
+$quote = str_ends_with($path, '/jobs/quote') ? [
+    'quoteId' => 'q_test',
+    'currency' => 'USD',
+    'estimatedCost' => '0.0200',
+    'maxCharge' => '0.0200',
+] : [];
+
+envelope($quote + [
     'method' => $method,
     'path' => (string) ($_SERVER['REQUEST_URI'] ?? ''),
     'headers' => received_headers(),

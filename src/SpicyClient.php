@@ -1080,6 +1080,7 @@ final class SpicyClient
      */
     private static function normalizeBaseUrl(string $value): string
     {
+        $value = trim($value);
         $parts = parse_url($value);
         if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
             throw new \InvalidArgumentException('baseUrl must be an absolute URL');
@@ -1092,7 +1093,8 @@ final class SpicyClient
         }
 
         $host = strtolower(trim($parts['host'], '[]'));
-        $isLoopback = $host === 'localhost' || $host === '::1' || str_starts_with($host, '127.');
+        $isLoopback = $host === 'localhost' || $host === '::1'
+            || (str_starts_with($host, '127.') && inet_pton($host) !== false);
         if (strtolower($parts['scheme']) !== 'https' && !($isLoopback && strtolower($parts['scheme']) === 'http')) {
             throw new \InvalidArgumentException(
                 'baseUrl must use HTTPS; plain HTTP is allowed only for loopback development',
@@ -1186,7 +1188,21 @@ final class SpicyClient
         }
 
         // A quote moves no money and creates no task, so retrying is safe.
-        return $this->requireArray($this->request('POST', '/jobs/quote', body: $body, retryable: true));
+        $quote = $this->requireArray($this->request('POST', '/jobs/quote', body: $body, retryable: true));
+        if (($quote['currency'] ?? null) !== 'USD'
+            || !is_string($quote['quoteId'] ?? null) || trim($quote['quoteId']) === ''
+            || !self::validUsd($quote['estimatedCost'] ?? null)
+            || !self::validUsd($quote['maxCharge'] ?? null)
+            || (isset($quote['expectedCharge']) && !self::validUsd($quote['expectedCharge']))) {
+            throw new SpicyApiError('expected a valid USD quote', status: 200);
+        }
+
+        return $quote;
+    }
+
+    private static function validUsd(mixed $value): bool
+    {
+        return is_string($value) && preg_match('/\A[0-9]+(?:\.[0-9]{1,9})?\z/', $value) === 1;
     }
 
     /**
@@ -1260,9 +1276,17 @@ final class SpicyClient
             $body['callBackUrl'] = $callBackUrl;
         }
         if ($quoteId !== null) {
+            if (trim($quoteId) === '') {
+                throw new \InvalidArgumentException('quoteId must not be blank');
+            }
             $body['quoteId'] = $quoteId;
         }
         if ($expectedCost !== null) {
+            if (!self::validUsd($expectedCost)) {
+                throw new \InvalidArgumentException(
+                    'expectedCost must be a non-negative USD decimal with at most nine fractional digits',
+                );
+            }
             $body['expectedCost'] = $expectedCost;
         }
 
@@ -2226,6 +2250,13 @@ final class SpicyClient
                     $remaining,
                 );
             } catch (SpicyTimeoutError $error) {
+                if (str_contains($error->getMessage(), $this->apiKey)
+                    || str_contains($error->taskId ?? '', $this->apiKey)) {
+                    $error = new SpicyTimeoutError(
+                        $this->redact($error->getMessage()),
+                        $error->taskId === null ? null : $this->redact($error->taskId),
+                    );
+                }
                 // Timeouts are caught separately from transport failures: a timeout means the
                 // request may have arrived and the outcome is unknown, so the decision still rests
                 // solely on $retryable. The type must propagate unchanged - waitForTerminal relies
@@ -2237,6 +2268,16 @@ final class SpicyClient
                 $this->sleep(min($this->retryDelay($attempt, null), max(0.0, $deadline - $this->now())));
                 continue;
             } catch (SpicyTransportError $error) {
+                if (str_contains($error->describe(), $this->apiKey)) {
+                    $error = new SpicyTransportError(
+                        $this->redact($error->getMessage()),
+                        status: $error->status,
+                        businessCode: $error->businessCode,
+                        requestId: $this->redact($error->requestId),
+                        retryAfterSeconds: $error->retryAfterSeconds,
+                        reason: $error->reason === null ? null : $this->redact($error->reason),
+                    );
+                }
                 // A transport failure yields no response, so whether the request reached the
                 // server is unknown. Only calls declared retryable are resent.
                 if (!$retryable || $attempt === $this->maxRetries) {
@@ -2248,10 +2289,10 @@ final class SpicyClient
             }
 
             $decoded = json_decode($response->body, true);
-            $error = self::envelopeError($response, $decoded);
+            $error = $this->envelopeError($response, $decoded);
             if ($error === null) {
                 /** @var array<string,mixed> $decoded */
-                return self::envelopeData($response, $decoded);
+                return $this->envelopeData($response, $decoded);
             }
 
             $canRetry = $retryable
@@ -2291,7 +2332,7 @@ final class SpicyClient
      *                       decoded again: a model list with schemas is large
      *                       enough that parsing it twice is measurable.
      */
-    private static function envelopeError(HttpResponse $response, mixed $decoded): ?SpicyApiError
+    private function envelopeError(HttpResponse $response, mixed $decoded): ?SpicyApiError
     {
         $isObject = is_array($decoded) && !array_is_list($decoded);
 
@@ -2321,13 +2362,18 @@ final class SpicyClient
             : null;
 
         return new SpicyApiError(
-            $message,
+            $this->redact($message),
             status: $response->status,
             businessCode: $code,
-            requestId: $requestId,
+            requestId: $this->redact($requestId),
             retryAfterSeconds: self::parseRetryAfter($response->header('Retry-After')),
-            reason: $reason,
+            reason: $reason === null ? null : $this->redact($reason),
         );
+    }
+
+    private function redact(string $text): string
+    {
+        return str_replace($this->apiKey, '[REDACTED]', $text);
     }
 
     /**
@@ -2335,14 +2381,14 @@ final class SpicyClient
      *
      * @param array<string,mixed> $decoded
      */
-    private static function envelopeData(HttpResponse $response, array $decoded): mixed
+    private function envelopeData(HttpResponse $response, array $decoded): mixed
     {
         if (!array_key_exists('data', $decoded)) {
             throw new SpicyApiError(
                 'a successful envelope omitted data',
                 status: $response->status,
                 businessCode: 200,
-                requestId: is_string($decoded['request_id'] ?? null) ? $decoded['request_id'] : '',
+                requestId: is_string($decoded['request_id'] ?? null) ? $this->redact($decoded['request_id']) : '',
             );
         }
 

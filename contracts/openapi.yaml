@@ -733,7 +733,9 @@ paths:
         to an immutable private key. Reference this uploaded file with the returned
         spicy:// URI. Publicly accessible HTTPS media URLs can instead be passed
         directly in supported model input fields, without uploading. Repeating
-        a successful commit is idempotent.
+        a successful commit is idempotent. If the connection drops or the
+        server returns 503, retry this request with the same fileId. Observe
+        Retry-After when present. You can retry without uploading the bytes again.
       parameters:
         - name: fileId
           in: path
@@ -752,6 +754,7 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/ServerError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /api/v1/files/import:
     post:
       x-spicy-key-capability: run_models

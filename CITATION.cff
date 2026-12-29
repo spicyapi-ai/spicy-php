@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use the SpicyAPI PHP SDK in your work, please cite this software."
+type: software
+title: "SpicyAPI PHP SDK"
+authors:
+  - name: SpicyAPI
+    website: https://spicyapi.ai
+url: https://spicyapi.ai
+repository-code: https://github.com/spicyapi-ai/spicy-php
+license: MIT

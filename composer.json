@@ -6,7 +6,7 @@
   "homepage": "https://spicyapi.ai",
   "keywords": ["spicyapi", "image-generation", "video-generation", "ai", "api-client"],
   "support": {
-    "docs": "https://docs.spicyapi.ai",
+    "docs": "https://spicyapi.ai/docs",
     "issues": "https://spicyapi.ai/contact",
     "source": "https://github.com/spicyapi-ai/spicy-php"
   },
