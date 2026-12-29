@@ -787,6 +787,39 @@ unset($server['HTTP_X_WEBHOOK_SIGNATURE']);
 try { SpicyWebhook::verifyRequest($secret, $server, $v2Body); check('missing signature header rejected', false); }
 catch (SpicyWebhookError $e) { check('missing signature header rejected', $e->reason === 'missing_header'); }
 
+// The bounded read behind verifyRequest: php://input carries no body under CLI, so the
+// reader is exercised directly on a temp stream (reflection, as loopback.php does for
+// the client's private request()). One byte past the limit is read, the rest is not.
+$readRequestBody = new ReflectionMethod(SpicyWebhook::class, 'readRequestBody');
+$readRequestBody->setAccessible(true);
+$boundedStream = fopen('php://temp', 'r+b');
+fwrite($boundedStream, str_repeat('x', 100));
+rewind($boundedStream);
+check('the request body read stops one byte past maxBodyBytes',
+    $readRequestBody->invoke(null, 4, $boundedStream) === 'xxxxx'
+    && stream_get_contents($boundedStream) === str_repeat('x', 95));
+fclose($boundedStream);
+$boundedStream = fopen('php://temp', 'r+b');
+fwrite($boundedStream, $v2Body);
+rewind($boundedStream);
+check('a body within maxBodyBytes is read whole',
+    $readRequestBody->invoke(null, SpicyWebhook::DEFAULT_MAX_BODY_BYTES, $boundedStream) === $v2Body);
+fclose($boundedStream);
+$boundedStream = fopen('php://temp', 'r+b');
+check('an empty request body reads as an empty string',
+    $readRequestBody->invoke(null, 4, $boundedStream) === '');
+fclose($boundedStream);
+// A negative limit must not reach stream_get_contents(), where -1 means "read to EOF".
+$boundedStream = fopen('php://temp', 'r+b');
+fwrite($boundedStream, str_repeat('x', 100));
+rewind($boundedStream);
+check('a negative maxBodyBytes still reads at most one byte',
+    $readRequestBody->invoke(null, -1, $boundedStream) === 'x');
+fclose($boundedStream);
+$server['HTTP_X_WEBHOOK_SIGNATURE'] = $sig2;
+try { SpicyWebhook::verifyRequest($secret, $server, str_repeat('x', 100), maxBodyBytes: 4); check('verifyRequest rejects an oversized body as body_too_large', false); }
+catch (SpicyWebhookError $e) { check('verifyRequest rejects an oversized body as body_too_large', $e->reason === 'body_too_large'); }
+
 // The signature's shape: Base64 over HMAC-SHA256.
 $expected = base64_encode(hash_hmac('sha256', 'task_9.' . $now . '.' . hash('sha256', $v2Body), $secret, true));
 check('signature is base64(hmac_sha256(taskId.timestamp.hex_sha256(body)))', $sig2 === $expected);
