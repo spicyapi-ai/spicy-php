@@ -3294,6 +3294,16 @@ final class SpicyWebhook
     public const DEFAULT_MAX_BODY_BYTES = 1048576;
 
     /**
+     * Test seam: when set, verifyRequest() reads the body from this stream
+     * instead of `php://input`. Private and unset in production; the tests
+     * set it via reflection so the default read path can be exercised under
+     * CLI, where `php://input` carries no request body.
+     *
+     * @var resource|null
+     */
+    private static $requestBodyStream = null;
+
+    /**
      * Build the expected signature. Exposed so tests can forge a valid delivery.
      *
      * @param string $timestamp The header value verbatim. It is signed as text,
@@ -3465,8 +3475,10 @@ final class SpicyWebhook
      */
     private static function readRequestBody(int $maxBodyBytes, $stream = null): string
     {
-        $ownsStream = $stream === null;
-        $stream ??= fopen('php://input', 'rb');
+        // Only a stream opened here is closed here; an injected one (the
+        // parameter, or the test seam) stays the caller's to close.
+        $ownsStream = $stream === null && self::$requestBodyStream === null;
+        $stream ??= self::$requestBodyStream ?? fopen('php://input', 'rb');
         if ($stream === false) {
             return '';
         }

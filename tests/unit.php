@@ -820,6 +820,38 @@ $server['HTTP_X_WEBHOOK_SIGNATURE'] = $sig2;
 try { SpicyWebhook::verifyRequest($secret, $server, str_repeat('x', 100), maxBodyBytes: 4); check('verifyRequest rejects an oversized body as body_too_large', false); }
 catch (SpicyWebhookError $e) { check('verifyRequest rejects an oversized body as body_too_large', $e->reason === 'body_too_large'); }
 
+// End to end through verifyRequest's default read: no $rawBody, the body comes
+// from the stream seam. If that read ever goes back to unbounded, the oversized
+// case below still fails verification but the stream position gives it away.
+$bodyStreamProp = new ReflectionProperty(SpicyWebhook::class, 'requestBodyStream');
+$bodyStreamProp->setAccessible(true);
+$boundedStream = fopen('php://temp', 'r+b');
+fwrite($boundedStream, str_repeat('x', 100));
+rewind($boundedStream);
+$bodyStreamProp->setValue(null, $boundedStream);
+try {
+    SpicyWebhook::verifyRequest($secret, $server, maxBodyBytes: 4);
+    check('verifyRequest default read rejects an oversized body as body_too_large', false);
+} catch (SpicyWebhookError $e) {
+    check('verifyRequest default read rejects an oversized body as body_too_large', $e->reason === 'body_too_large');
+} finally {
+    check('verifyRequest default read stops one byte past maxBodyBytes',
+        stream_get_contents($boundedStream) === str_repeat('x', 95));
+    $bodyStreamProp->setValue(null, null);
+    fclose($boundedStream);
+}
+$boundedStream = fopen('php://temp', 'r+b');
+fwrite($boundedStream, $v2Body);
+rewind($boundedStream);
+$bodyStreamProp->setValue(null, $boundedStream);
+try {
+    $v = SpicyWebhook::verifyRequest($secret, $server, toleranceSeconds: 10_000_000_000);
+    check('verifyRequest default read verifies a body within maxBodyBytes', $v->taskId === 'task_9');
+} finally {
+    $bodyStreamProp->setValue(null, null);
+    fclose($boundedStream);
+}
+
 // The signature's shape: Base64 over HMAC-SHA256.
 $expected = base64_encode(hash_hmac('sha256', 'task_9.' . $now . '.' . hash('sha256', $v2Body), $secret, true));
 check('signature is base64(hmac_sha256(taskId.timestamp.hex_sha256(body)))', $sig2 === $expected);
