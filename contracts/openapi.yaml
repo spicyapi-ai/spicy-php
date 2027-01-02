@@ -2249,9 +2249,16 @@ components:
                   type: object
                   additionalProperties: { type: array, items: {} }
                   description: Present only with `unsupported_combination`. Keys are input field names; values are that field's values that cannot run with the other inputs unchanged.
+                minAmountUsd:
+                  type: string
+                  pattern: '^[0-9]+(?:\.[0-9]{2})$'
+                  description: Present only with `crypto_amount_below_minimum`. Refreshed effective minimum top-up in USD for the selected coin and network.
+                orderId:
+                  type: string
+                  description: Present with `checkout_idempotency_conflict` (order already mapped to the caller's `Idempotency-Key`) or `topup_promotion_pending` (40923, open promotion order already holding the account's one-time bonus).
                 reason:
                   type: string
-                  enum: [asset_library_locked, asset_library_full, asset_file_too_large, asset_daily_limit, asset_storage_full, asset_permission_denied, asset_workspace_forbidden, asset_entity_name_taken, unverified_cap_exceeded, connector_cap_exceeded, connector_cap_required, mcp_account_not_allowed, adult_confirmation_required, real_people_attestation_required, real_person_rejected, minor_safety, uk_prohibited, public_figure, safety_policy_blocked, safety_review_required, region_model_unavailable, unsupported_combination, checkout_expires_on_its_own, checkout_not_cancelable, subject_swap_disabled, custom_lora_disabled]
+                  enum: [asset_library_locked, asset_library_full, asset_file_too_large, asset_daily_limit, asset_storage_full, asset_permission_denied, asset_workspace_forbidden, asset_entity_name_taken, unverified_cap_exceeded, connector_cap_exceeded, connector_cap_required, mcp_account_not_allowed, adult_confirmation_required, real_people_attestation_required, real_person_rejected, minor_safety, uk_prohibited, public_figure, safety_policy_blocked, safety_review_required, region_model_unavailable, unsupported_combination, checkout_expires_on_its_own, checkout_not_cancelable, subject_swap_disabled, custom_lora_disabled, crypto_amount_below_minimum, checkout_idempotency_conflict, topup_promotion_pending]
     CreateTaskRequest:
       type: object
       required: [model, input]
@@ -2549,6 +2556,7 @@ components:
           items: { $ref: '#/components/schemas/TaskTranscriptWord' }
     TaskOutputAsset:
       type: object
+      description: Output files for API consumers. Console-only preview images are not additional output assets.
       additionalProperties: true
       properties:
         key: { type: string, description: Compatibility identifier for optional download-url requests. }
