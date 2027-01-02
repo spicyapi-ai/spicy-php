@@ -121,6 +121,9 @@ foreach ([
 $error = createError(new ScriptedTransport([refusal(409, headers: ['retry-after' => '2'])]));
 check('a key still in progress is not explained as a conflict', $error instanceof SpicyApiError
     && str_contains($error->guidance(), 'still being processed') && !str_contains($error->guidance(), 'different request'));
+check('and both the message and the guidance say how long to wait', $error instanceof SpicyApiError
+    && str_contains($error->getMessage(), 'Wait 2s, then send the same request again')
+    && str_contains($error->guidance(), 'Wait 2s, then send the same request again'));
 
 echo "create: the platform refused it\n";
 foreach ([
@@ -156,6 +159,19 @@ $error = createError(new ScriptedTransport([new SpicyTransportError('reset'), re
 checkHeld('a refunded failure is settled', $error, [SpicyApiError::class, null, KEY, false]);
 check('and still asks for a new key only', $error instanceof SpicyApiError
     && str_contains($error->guidance(), 'new Idempotency-Key') && !str_contains($error->guidance(), 'same Idempotency-Key'));
+
+foreach ([[402, 40201], [402, 40202], [409, 40901], [429, 429], [429, 42901]] as [$status, $code]) {
+    $error = createError(new ScriptedTransport([new SpicyTransportError('reset'), refusal($status, $code), refusal($status, $code)]), 1);
+    $guidance = $error instanceof SpicyApiError ? $error->guidance() : '';
+    check("$status/$code after an unclear attempt does not deny what it then warns about",
+        str_contains($guidance, 'The task may already exist') && preg_match('/nothing was|no task was|not processed/i', $guidance) !== 1, $guidance);
+}
+foreach ([429, 42901] as $code) {
+    $error = createError(new ScriptedTransport([refusal(429, $code)]));
+    $guidance = $error instanceof SpicyApiError ? $error->guidance() : '';
+    check("$code says to keep the key", str_contains($guidance, 'same Idempotency-Key')
+        && preg_match('/no task was/i', $guidance) !== 1, $guidance);
+}
 
 echo "create: accepted, but the answer is unusable\n";
 foreach (['{"code":200,', '[]', '{"code":200,"msg":"success","data":{}}', '{"code":200,"msg":"success"}'] as $body) {
@@ -194,9 +210,33 @@ $error = caught(static fn () => client($transport, 2)->retryTask(TASK));
 checkHeld('a generated key is carried too', $error, [SpicyApiError::class, null, $transport->keys[0] ?? 'none sent', true]);
 check('and sent once', count($transport->keys) === 1);
 
+echo "one exception object thrown again and again\n";
+foreach ([new SpicyTransportError('reset'), new SpicyTimeoutError('timed out')] as $shared) {
+    $original = $shared->getMessage();
+    $client = client(new ScriptedTransport([$shared, $shared, $shared]));
+    caught(static fn () => $client->getTask(TASK));
+    if ($shared instanceof SpicyTransportError) {
+        checkHeld('a wait names its task', caught(static fn () => $client->waitForTerminal(TASK)), [$shared::class, TASK, null, false]);
+    } else {
+        $shared->addRecovery('From a wait.', TASK);
+    }
+    $error = caught(static fn () => $client->createTask('m', ['prompt' => 'p'], idempotencyKey: KEY));
+    checkHeld('the next create does not inherit that task', $error, [$shared::class, null, KEY, true]);
+    check('nor its message', $error === $shared && !str_contains($error->getMessage(), TASK)
+        && str_starts_with($error->getMessage(), $original . '. The task may have been created.'), (string) $error?->getMessage());
+}
+$shared = new SpicyTransportError('reset');
+$client = client(new ScriptedTransport([$shared, $shared]));
+caught(static fn () => $client->createTask('m', ['prompt' => 'p'], idempotencyKey: KEY));
+$error = caught(static fn () => $client->waitForTerminal(TASK));
+checkHeld('a wait does not inherit the key of an earlier create', $error, [SpicyTransportError::class, TASK, null, false]);
+check('nor its message', !str_contains((string) $error?->getMessage(), KEY));
+
 echo "never sent\n";
-$error = createError(new ScriptedTransport([]), key: null);
-check('an unexpected exception passes through', $error instanceof LogicException);
+$own = new RuntimeException('from a custom transport');
+$error = createError(new ScriptedTransport([$own]), key: null);
+check('an exception outside the Transport contract passes through untouched',
+    $error === $own && $own->getMessage() === 'from a custom transport');
 $error = caught(static fn () => client(new ScriptedTransport([]))
     ->createTask('m', ['prompt' => str_repeat('a', SpicyClient::MAX_REQUEST_BYTES)], idempotencyKey: KEY));
 checkHeld('an oversized request created nothing', $error, [SpicyApiError::class, null, KEY, false]);

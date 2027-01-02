@@ -325,7 +325,7 @@ try {
         $error->taskId !== null => $client->waitForTerminal($error->taskId),
         // It may exist: same request, same key.
         $error->outcomeUnknown => $client->waitForTerminal($create($error->idempotencyKey)['taskId']),
-        // Refused: no task and no charge.
+        // Refused: guidance() says what to change. Keep the key unless it asks for a new one.
         default => throw $error,
     };
 }
@@ -337,6 +337,10 @@ A key is remembered for 24 hours, per account and API key. Sent again with the s
 Store the key with your own record before you create the task if the generation matters beyond this
 request. PHP's `max_execution_time` or a killed worker ends the script without any exception to read it
 from.
+
+The same goes for a custom `Transport`: pass your own key. Only `SpicyTransportError` and
+`SpicyTimeoutError` can carry a generated one, so an exception of your HTTP library that gets through
+loses it.
 
 ## Errors
 
@@ -364,7 +368,8 @@ what to do:
 | `40310` | the account has not verified its email address | open the verification link; the same key then works |
 | `409` | the idempotency key was reused for a different request, or by a sibling key | resend the original request under that key, or the changed one under a new key |
 | `40901` | the price moved before the task was created | quote again, keep the same idempotency key |
-| `42901` | too many of the account's tasks are running | wait for one to finish, then send it again |
+| `429` | requests are arriving too fast | wait for `Retry-After`, then send it again under the same key |
+| `42901` | too many of the account's tasks are running | wait for one to finish, then send it again under the same key |
 | `503` | a dependency is briefly unavailable | back off by `Retry-After` |
 | `50301` | no usable deployment or price right now | refresh the catalogue |
 | `50302` | a synchronous generation failed upstream and was refunded | retry with a **new** idempotency key |

@@ -422,6 +422,9 @@ class SpicyApiError extends \RuntimeException
      */
     public bool $outcomeUnknown = false;
 
+    /** @var array{string, ?string}|null The message and task ID before {@see self::addRecovery()}. */
+    private ?array $original = null;
+
     /** HTTP statuses this client may retry on its own. */
     public const RETRYABLE_STATUSES = [408, 429, 500, 502, 503, 504];
 
@@ -492,8 +495,8 @@ class SpicyApiError extends \RuntimeException
         $specific = $this->specificGuidance();
         $recovery = null;
         if ($this->outcomeUnknown) {
-            $recovery = 'The task may already exist. Send the same request again under the same '
-                . 'Idempotency-Key: an existing task is returned instead of a second paid one.';
+            $recovery = 'The task may already exist. '
+                . $this->resendAdvice('under the same Idempotency-Key');
         } elseif ($this->taskId !== null && $this->status !== 404) {
             $recovery = sprintf(
                 'Task %s is not affected and is billed as usual. Read it again with '
@@ -539,13 +542,12 @@ class SpicyApiError extends \RuntimeException
                 . 'the API. Open the verification link sent at sign-up, or send a new one from the Console; the same key '
                 . 'starts working as soon as the address is verified.',
             409 => $this->retryAfterSeconds !== null
-                ? 'An earlier request under this Idempotency-Key is still being processed. Wait for '
-                . 'Retry-After.'
+                ? 'An earlier request under this Idempotency-Key is still being processed.'
                 : 'Idempotency conflict. This key was already used for a different request, or it '
                 . 'belongs to a sibling API key of the same account. Resend the original request under '
                 . 'the original key — that returns the first task rather than creating a second — or '
                 . 'submit the changed request under a new key.',
-            40901 => 'The quote expired or the price changed, and nothing was reserved. Quote again and '
+            40901 => 'The quote expired or the price changed. Quote again and '
                 . 'resend with the new quoteId and expectedCost, keeping the original Idempotency-Key '
                 . 'so an already accepted task is recovered instead of created twice.',
             50301 => 'The model currently has no usable deployment or effective price. Retrying the same '
@@ -554,12 +556,29 @@ class SpicyApiError extends \RuntimeException
                 . 'request again under a new Idempotency-Key: the original key replays the recorded '
                 . 'failure, so a retry that keeps it can never succeed.',
             503 => 'A dependency is temporarily unavailable. Back off, honouring Retry-After when present.',
-            429 => 'Account rate limit exceeded. Back off, honouring Retry-After.',
-            42901 => 'Too many tasks of this account are running, and no task was created. Wait for one '
-                . 'to finish, then send the request again.',
+            429 => 'Account rate limit exceeded. Back off, honouring Retry-After, and keep the same '
+                . 'Idempotency-Key if the request had one.',
+            // Says nothing about whether a task exists: another copy of this request, still being
+            // accepted, may be what holds the last slot.
+            42901 => 'Too many tasks of this account are running. Wait for one to finish, then send the '
+                . 'request again under the same Idempotency-Key.',
             413 => 'The request body exceeds the accepted size. Upload large media instead of inlining it.',
             default => null,
         };
+    }
+
+    /**
+     * How to get the task back, for an error whose outcome is unknown.
+     *
+     * @internal
+     */
+    public function resendAdvice(string $key): string
+    {
+        return sprintf(
+            '%s the same request again %s: an existing task is returned instead of a second paid one.',
+            $this->retryAfterSeconds > 0 ? sprintf('Wait %ds, then send', (int) ceil($this->retryAfterSeconds)) : 'Send',
+            $key,
+        );
     }
 
     /**
@@ -573,10 +592,14 @@ class SpicyApiError extends \RuntimeException
         ?string $idempotencyKey = null,
         bool $outcomeUnknown = false,
     ): void {
-        $this->taskId ??= $taskId;
+        // A transport may throw the same object every time. Nothing of an earlier call may stay on
+        // it: a task ID left over from a wait would send the caller to the wrong task.
+        $this->original ??= [$this->message, $this->taskId];
+        [$this->message, $ownTaskId] = $this->original;
+        $this->taskId = $taskId ?? $ownTaskId;
         $this->idempotencyKey = $idempotencyKey;
         $this->outcomeUnknown = $outcomeUnknown;
-        if ($advice !== '' && !str_contains($this->message, $advice)) {
+        if ($advice !== '') {
             $separator = preg_match('/[.!?]\z/', $this->message) === 1 ? ' ' : '. ';
             $this->message .= $separator . $advice;
         }
@@ -767,6 +790,16 @@ final class HttpResponse
  *
  * Swapping it is how the client is tested without a network, and how a host
  * application routes calls through its own egress proxy or instrumentation.
+ *
+ * Two rules protect a paid call from being paid for twice:
+ *
+ *  - throw only the two exceptions below; convert whatever your HTTP library
+ *    throws. Any other exception reaches the caller as it is, without the
+ *    idempotency key. If you cannot rule one out, always pass your own
+ *    `idempotencyKey` to {@see SpicyClient::createTask()} and
+ *    {@see SpicyClient::retryTask()}, because a generated one would be lost.
+ *  - send each request once. A resend the client does not know about can turn
+ *    "the task may exist" into "the platform refused it".
  */
 interface Transport
 {
@@ -1562,11 +1595,8 @@ final class SpicyClient
                     $outcome->taskId,
                 );
             } elseif ($outcome->unknown) {
-                $advice = sprintf(
-                    'The task may have been created. Send the same request again with '
-                    . 'idempotencyKey: \'%s\' - an existing task is returned instead of a second paid one.',
-                    $key,
-                );
+                $advice = 'The task may have been created. '
+                    . $error->resendAdvice(sprintf('with idempotencyKey \'%s\'', $key));
             }
             $error->addRecovery(
                 $this->redact($advice),
