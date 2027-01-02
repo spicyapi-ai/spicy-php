@@ -901,12 +901,13 @@ final class CurlTransport implements Transport
 
         // libcurl silently resends a request on a new socket if a reused keep-alive connection
         // closes before any response bytes arrive, regardless of HTTP method and without being able
-        // to rewind a PHP stream handle (CURLE_SEND_FAIL_REWIND, error 65). Force a fresh
-        // connection for non-idempotent requests without an Idempotency-Key and for streamed
-        // resource uploads.
-        $resendSafe = in_array(strtoupper($method), ['GET', 'HEAD', 'OPTIONS'], true)
-            || array_key_exists('idempotency-key', $lowerHeaders);
-        if (!$resendSafe || is_resource($body)) {
+        // to rewind a PHP stream handle (CURLE_SEND_FAIL_REWIND, error 65). It then reports the
+        // second answer only. An Idempotency-Key makes the resend harmless but not its silence: a
+        // 401 or 429 to the second request would read as "no task was created" while the first one
+        // had created it. So everything but a plain read, and every streamed upload, gets a fresh
+        // connection, which later reads can reuse.
+        $isRead = in_array(strtoupper($method), ['GET', 'HEAD', 'OPTIONS'], true);
+        if (!$isRead || is_resource($body)) {
             $options[CURLOPT_FRESH_CONNECT] = true;
         }
 
@@ -2474,13 +2475,6 @@ final class SpicyClient
             }
         }
 
-        $transport = $this->transport;
-        if ($outcome !== null && !$retryable && $transport instanceof CurlTransport) {
-            // This call must go out once. libcurl resends a request by itself when a kept-alive
-            // connection turns out to be dead; a clone starts without any connection to reuse.
-            $transport = clone $transport;
-        }
-
         $url = $this->baseUrl . $path;
         $lastError = null;
         $budget = $timeoutSeconds ?? $this->requestTimeoutSeconds;
@@ -2497,7 +2491,7 @@ final class SpicyClient
             }
             $outcome?->sending();
             try {
-                $response = $transport->send(
+                $response = $this->transport->send(
                     $method,
                     $url,
                     $requestHeaders,

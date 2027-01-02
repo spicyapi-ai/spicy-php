@@ -146,6 +146,16 @@ foreach (['CurlTransport' => new CurlTransport(), 'StreamTransport' => new Strea
     }
 }
 
+/** What a host application's logging or metrics wrapper looks like. */
+final class ForwardingTransport implements Transport
+{
+    public function __construct(private readonly Transport $inner) {}
+    public function send(string $method, string $url, array $headers, $body, float $timeoutSeconds): \SpicyApi\HttpResponse
+    {
+        return $this->inner->send($method, $url, $headers, $body, $timeoutSeconds);
+    }
+}
+
 /* The upload leg: really PUT bytes at the loopback "storage", checking streaming and header
    forwarding one by one. */
 echo "upload (CurlTransport, streaming)\n";
@@ -393,6 +403,46 @@ if (is_resource($php1Proc)) {
         "threw=" . ($php1Threw ? 'yes' : 'no') . " summary={$php1Summary}");
 } else {
     check('PHP-1 loopback server started', false);
+}
+
+// A paid call on a warm connection: the server creates the task, the connection dies, and a second
+// request is refused. libcurl would send that second request by itself and report only its refusal,
+// which reads as "nothing was created". Every attempt has to be one the client knows about.
+foreach ([[401, 401], [403, 40301], [429, 42901]] as [$status, $code]) {
+    foreach (['CurlTransport' => false, 'a transport around CurlTransport' => true] as $name => $wrapped) {
+        foreach ([0, 2] as $maxRetries) {
+            $proc = proc_open(
+                [PHP_BINARY, __DIR__ . '/srv/drop-then-refuse.php', (string) $status, (string) $code],
+                [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']],
+                $pipes,
+            );
+            $address = trim((string) fgets($pipes[1]));
+            $curl = new CurlTransport();
+            $client = new SpicyClient(
+                baseUrl: "http://{$address}/api/v1",
+                transport: $wrapped ? new ForwardingTransport($curl) : $curl,
+                maxRetries: $maxRetries,
+                sleeper: static function (float $s): void {},
+            );
+            $client->quote('m', ['prompt' => 'p']);
+            $error = null;
+            try {
+                $client->createTask('m', ['prompt' => 'p'], idempotencyKey: 'generation-1');
+            } catch (SpicyApiError $error) {
+            }
+            (new CurlTransport())->send('GET', "http://{$address}/stop", [], null, 5.0);
+            $creates = (int) trim((string) fgets($pipes[1]));
+            fclose($pipes[1]);
+            proc_close($proc);
+
+            $label = "$name, warm connection, $maxRetries retries, then $code";
+            check("$label: the task may exist", ($error->outcomeUnknown ?? null) === true
+                && ($error->idempotencyKey ?? null) === 'generation-1', (string) $error?->getMessage());
+            // 401 and 403 end the call on the second attempt; 429 uses up every retry.
+            $expected = $maxRetries === 0 ? 1 : ($status === 429 ? 3 : 2);
+            check("$label: nothing is sent behind the client's back", $creates === $expected, "sent $creates, expected $expected");
+        }
+    }
 }
 
 // Regression PHP-2: a streamed file upload (resource body) must open a fresh connection instead of

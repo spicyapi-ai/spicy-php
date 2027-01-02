@@ -16,6 +16,9 @@ The version of this package is its git tag; `composer.json` carries no version f
 
 - `createTask()` and `retryTask()` send a generated `Idempotency-Key` when you pass none, and the error
   carries it. Such a call is still not resent automatically.
+- `CurlTransport` opens a new connection for every request that is not a plain read, also when it has an
+  `Idempotency-Key`. libcurl used to resend such a request by itself when a kept-alive connection was
+  dead, and then reported the second answer only.
 - A successful answer to `createTask()` or `retryTask()` that names no task throws `SpicyApiError` with
   the key, instead of returning a record without `taskId`.
 - `SpicyWebhook` accepts bodies up to 8 MiB by default instead of 1 MiB. A delivery with a large input
