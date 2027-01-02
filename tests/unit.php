@@ -763,8 +763,12 @@ try { SpicyWebhook::verify('[1,2,3]', (string) $now, $sig2, 2, $secret, now: $no
 catch (SpicyWebhookError $e) { check('JSON array body rejected', $e->reason === 'invalid_json'); }
 try { SpicyWebhook::verify($v2Body, (string) $now, $sig2, 2, '  ', now: $now); check('blank secret rejected', false); }
 catch (SpicyWebhookError $e) { check('blank secret rejected', $e->reason === 'invalid_secret'); }
-try { SpicyWebhook::verify(str_repeat('x', 2_000_000), (string) $now, $sig2, 2, $secret, now: $now); check('oversized body rejected before HMAC', false); }
+try { SpicyWebhook::verify(str_repeat('x', SpicyWebhook::DEFAULT_MAX_BODY_BYTES + 1), (string) $now, $sig2, 2, $secret, now: $now); check('oversized body rejected before HMAC', false); }
 catch (SpicyWebhookError $e) { check('oversized body rejected before HMAC', $e->reason === 'body_too_large'); }
+// A record with a large output: several MiB is ordinary for an embedding batch.
+$large = json_encode(['request_id' => 'd1', 'data' => ['taskId' => 't_1', 'output' => str_repeat('0.123456789,', 300_000)]], JSON_THROW_ON_ERROR);
+try { check('a delivery of several MiB is accepted', SpicyWebhook::verify($large, (string) $now, SpicyWebhook::computeSignature('t_1', (string) $now, $large, $secret), 2, $secret, now: $now)->taskId === 't_1'); }
+catch (SpicyWebhookError $e) { check('a delivery of several MiB is accepted', false, $e->reason); }
 try { SpicyWebhook::verify($v2Body, (string) $now, $sig2, 7, $secret, now: $now); check('unknown payload version rejected', false); }
 catch (SpicyWebhookError $e) { check('unknown payload version rejected', $e->reason === 'invalid_payload'); }
 

@@ -262,6 +262,11 @@ Three ways PHP code gets this wrong, all of which this class avoids:
 - **Skipping the timestamp check.** A valid signature stays valid forever; without a freshness
   window, a captured delivery can be replayed.
 
+A delivery carries the whole task record, including its input and output, so it can be several MiB. Up
+to 8 MiB is accepted by default (`maxBodyBytes` changes that). Check your web server's own limit too:
+nginx stops at 1 MB unless you raise `client_max_body_size`, and a delivery that is too large once is
+too large on every redelivery.
+
 ## Balance, usage and history
 
 ```php

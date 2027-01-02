@@ -2,6 +2,13 @@
 
 The version of this package is its git tag; `composer.json` carries no version field.
 
+## Unreleased
+
+### Changed
+
+- `SpicyWebhook` accepts bodies up to 8 MiB by default instead of 1 MiB. A delivery with a large input
+  or output, such as an embedding batch, was refused on every redelivery.
+
 ## 0.3.1
 
 - Add `outputEmbeddings()` for reading indexed vectors and their measured input token count.

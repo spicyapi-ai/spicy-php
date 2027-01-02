@@ -3291,7 +3291,14 @@ final class SpicyWebhook
     public const PAYLOAD_VERSION_HEADER = 'X-Webhook-Payload-Version';
 
     public const DEFAULT_TOLERANCE_SECONDS = 300;
-    public const DEFAULT_MAX_BODY_BYTES = 1048576;
+
+    /**
+     * 8 MiB, as {@see SpicyClient::MAX_RESPONSE_BYTES}. A delivery carries the
+     * whole task record: the request input (up to 2 MiB) and the output, which for
+     * an embedding batch runs to several MiB on its own. Refusing one is
+     * permanent, because every redelivery is the same size.
+     */
+    public const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024;
 
     /**
      * Build the expected signature. Exposed so tests can forge a valid delivery.
