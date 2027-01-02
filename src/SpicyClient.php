@@ -3595,6 +3595,16 @@ final class SpicyWebhook
     public const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024;
 
     /**
+     * Test seam: when set, verifyRequest() reads the body from this stream
+     * instead of `php://input`. Private and unset in production; the tests
+     * set it via reflection so the default read path can be exercised under
+     * CLI, where `php://input` carries no request body.
+     *
+     * @var resource|null
+     */
+    private static $requestBodyStream = null;
+
+    /**
      * Build the expected signature. Exposed so tests can forge a valid delivery.
      *
      * @param string $timestamp The header value verbatim. It is signed as text,
@@ -3724,7 +3734,7 @@ final class SpicyWebhook
         int $maxBodyBytes = self::DEFAULT_MAX_BODY_BYTES,
     ): VerifiedWebhook {
         $server ??= $_SERVER;
-        $body = $rawBody ?? (string) file_get_contents('php://input');
+        $body = $rawBody ?? self::readRequestBody($maxBodyBytes);
 
         $signature = self::serverHeader($server, self::SIGNATURE_HEADER);
         $timestamp = self::serverHeader($server, self::TIMESTAMP_HEADER);
@@ -3746,6 +3756,46 @@ final class SpicyWebhook
             toleranceSeconds: $toleranceSeconds,
             maxBodyBytes: $maxBodyBytes,
         );
+    }
+
+    /**
+     * Read the request body, but never more than one byte past $maxBodyBytes.
+     *
+     * The extra byte is what lets verify() reject an oversized body through its
+     * existing body_too_large path; reading the whole stream first would let an
+     * unauthenticated sender exhaust memory_limit before that check ever ran,
+     * which is the one thing $maxBodyBytes exists to prevent.
+     *
+     * A stream that cannot be opened or read yields '', matching the previous
+     * (string) file_get_contents('php://input') behaviour: verify() then fails
+     * on the empty body instead of this method inventing a new error.
+     *
+     * @param resource|null $stream Defaults to `php://input`; injectable so the
+     *                              bounded read can be tested under CLI, where
+     *                              `php://input` carries no request body.
+     */
+    private static function readRequestBody(int $maxBodyBytes, $stream = null): string
+    {
+        // Only a stream opened here is closed here; an injected one (the
+        // parameter, or the test seam) stays the caller's to close.
+        $ownsStream = $stream === null && self::$requestBodyStream === null;
+        $stream ??= self::$requestBodyStream ?? fopen('php://input', 'rb');
+        if ($stream === false) {
+            return '';
+        }
+
+        try {
+            // Clamp both ends: a negative length tells stream_get_contents() to
+            // read to EOF (unbounded again), and PHP_INT_MAX + 1 overflows.
+            $limit = $maxBodyBytes === PHP_INT_MAX ? PHP_INT_MAX : max(1, $maxBodyBytes + 1);
+            $body = stream_get_contents($stream, $limit);
+
+            return $body === false ? '' : $body;
+        } finally {
+            if ($ownsStream) {
+                fclose($stream);
+            }
+        }
     }
 
     /**
