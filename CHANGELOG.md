@@ -4,8 +4,20 @@ The version of this package is its git tag; `composer.json` carries no version f
 
 ## Unreleased
 
+### Added
+
+- Every `SpicyApiError` from `createTask()`, `retryTask()` and `waitForTerminal()` carries `$taskId`,
+  `$idempotencyKey` and `$outcomeUnknown`, and its message and `guidance()` say how to pick the task up
+  again instead of paying for a second one.
+- `SpicyBillingError` (402) and `SpicyPermissionError` (403), both subclasses of `SpicyApiError`.
+- `guidance()` covers 401, 403, 40309 and 42901.
+
 ### Changed
 
+- `createTask()` and `retryTask()` send a generated `Idempotency-Key` when you pass none, and the error
+  carries it. Such a call is still not resent automatically.
+- A successful answer to `createTask()` or `retryTask()` that names no task throws `SpicyApiError` with
+  the key, instead of returning a record without `taskId`.
 - `SpicyWebhook` accepts bodies up to 8 MiB by default instead of 1 MiB. A delivery with a large input
   or output, such as an embedding batch, was refused on every redelivery.
 

@@ -27,6 +27,7 @@ present, otherwise it falls back to the `https://` stream wrapper.
 use SpicyApi\SpicyClient;
 
 $client = new SpicyClient();                 // reads SPICY_API_KEY from the environment
+$key = SpicyClient::idempotencyKey();        // one per generation; keep it for resends
 
 $quote = $client->quote('MODEL_ID_FROM_CATALOG', ['prompt' => 'a lantern in fog']);
 printf("at most %s\n", $quote['maxCharge']); // decide before you spend
@@ -34,7 +35,7 @@ printf("at most %s\n", $quote['maxCharge']); // decide before you spend
 $task = $client->createTask(
     model: $quote['model'],
     input: ['prompt' => 'a lantern in fog'],
-    idempotencyKey: SpicyClient::idempotencyKey(),
+    idempotencyKey: $key,
     quoteId: $quote['quoteId'],
     expectedCost: $quote['estimatedCost'],
 );
@@ -294,22 +295,76 @@ every filter unchanged and moving only the cursor, and stopping when `hasMore` i
 `nextCursor` is empty — checking only `hasMore` turns a server-side glitch into an endless loop of
 paid calls that looks like a hang. `iterTasks()` does all of that.
 
+## Recover without paying twice
+
+When `createTask()`, `retryTask()` or `waitForTerminal()` fails, the `SpicyApiError` says what is left
+to pick up:
+
+| Property | Meaning |
+| --- | --- |
+| `$taskId` | the task that was created or was being read; read it again, do not submit it again |
+| `$idempotencyKey` | the key the create was sent under, also when you passed none and one was generated |
+| `$outcomeUnknown` | true when no clear answer came back, so the task may exist |
+
+```php
+use SpicyApi\SpicyApiError;
+use SpicyApi\SpicyClient;
+
+$client = new SpicyClient();
+$create = fn (string $key): array => $client->createTask(
+    model: 'MODEL_ID_FROM_CATALOG',
+    input: ['prompt' => 'a lantern in fog'],
+    idempotencyKey: $key,
+);
+
+try {
+    $final = $client->waitForTerminal($create(SpicyClient::idempotencyKey())['taskId']);
+} catch (SpicyApiError $error) {
+    $final = match (true) {
+        // The task exists: pick it up where it is.
+        $error->taskId !== null => $client->waitForTerminal($error->taskId),
+        // It may exist: same request, same key.
+        $error->outcomeUnknown => $client->waitForTerminal($create($error->idempotencyKey)['taskId']),
+        // Refused: no task and no charge.
+        default => throw $error,
+    };
+}
+```
+
+A key is remembered for 24 hours, per account and API key. Sent again with the same model, input and
+`callBackUrl`, it returns the original task in whatever state that is, and is not charged again.
+
+Store the key with your own record before you create the task if the generation matters beyond this
+request. PHP's `max_execution_time` or a killed worker ends the script without any exception to read it
+from.
+
 ## Errors
 
 Failures throw `SpicyApiError` carrying `$businessCode`, `$requestId`, `$retryAfterSeconds` and `$reason`.
-`$reason` is null unless the server sent one (see [Asset library](#asset-library)).
+`$reason` is null unless the server sent one (see [Asset library](#asset-library)). HTTP 402 throws the
+subclass `SpicyBillingError` and 403 the subclass `SpicyPermissionError`; neither is ever resent
+automatically.
 
 Branch on the business code or the reason, never on the message — messages are translated, codes
 are not. **HTTP
-503 is shared by three different business codes**, so the status alone cannot tell you what to do:
+402, 403, 429 and 503 are each shared by several business codes**, so the status alone cannot tell you
+what to do:
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `40003` | uploaded bytes do not match their ticket | upload again |
 | `40004` | no deployment serves that parameter combination | change the named parameter |
+| `40201` | the balance does not cover the request | add funds, then send it again |
+| `40202` | a spending limit of the key or account is reached | raise the limit, or wait until it resets |
+| `403` | the key lacks the permission, or the account cannot call the API now | check the key in the Console |
+| `40301` | the key is not allowed to run this model | allow the model for the key, or use another key |
+| `40302` | the key does not accept calls from this IP address | change the key's allow list, or call from an allowed address |
+| `40303` | the region is not served | changing the key or the model does not help |
+| `40309` | the account owner has to confirm being 18 or older | confirm in the Console, then call again |
 | `40310` | the account has not verified its email address | open the verification link; the same key then works |
 | `409` | the idempotency key was reused for a different request, or by a sibling key | resend the original request under that key, or the changed one under a new key |
 | `40901` | the price moved before the task was created | quote again, keep the same idempotency key |
+| `42901` | too many of the account's tasks are running | wait for one to finish, then send it again |
 | `503` | a dependency is briefly unavailable | back off by `Retry-After` |
 | `50301` | no usable deployment or price right now | refresh the catalogue |
 | `50302` | a synchronous generation failed upstream and was refunded | retry with a **new** idempotency key |
@@ -325,7 +380,7 @@ timeout.
 ## Two things that will save you money
 
 **Keep one idempotency key per submission**, and reuse it for every resend — a lost response does
-not prove the task was not created.
+not prove the task was not created. See [Recover without paying twice](#recover-without-paying-twice).
 
 **A task that succeeds is charged**, even if the result disappoints. `quote()` reserves nothing.
 

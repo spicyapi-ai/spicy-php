@@ -401,9 +401,27 @@ enum AssetErrorReason: string
  * message, which follows the account's error language. See
  * {@see AssetErrorReason} for the values in use today; an unknown value is
  * passed through as received.
+ *
+ * `$taskId`, `$idempotencyKey` and `$outcomeUnknown` are filled in by
+ * {@see SpicyClient::createTask()}, {@see SpicyClient::retryTask()} and
+ * {@see SpicyClient::waitForTerminal()}. They are what it takes to carry on
+ * after a failure without paying for a second task; treat them as read-only.
  */
 class SpicyApiError extends \RuntimeException
 {
+    /** The task that was created or was being read. Read it again; do not submit it again. */
+    public ?string $taskId = null;
+
+    /** The key the create was sent under, whether you passed it or the client generated it. */
+    public ?string $idempotencyKey = null;
+
+    /**
+     * True when no clear answer came back, so the task may exist. Sending the
+     * same request again under `$idempotencyKey` returns that task instead of
+     * creating a second one.
+     */
+    public bool $outcomeUnknown = false;
+
     /** HTTP statuses this client may retry on its own. */
     public const RETRYABLE_STATUSES = [408, 429, 500, 502, 503, 504];
 
@@ -471,12 +489,39 @@ class SpicyApiError extends \RuntimeException
      */
     public function guidance(): string
     {
+        $specific = $this->specificGuidance();
+        $recovery = null;
+        if ($this->outcomeUnknown) {
+            $recovery = 'The task may already exist. Send the same request again under the same '
+                . 'Idempotency-Key: an existing task is returned instead of a second paid one.';
+        } elseif ($this->taskId !== null && $this->status !== 404) {
+            $recovery = sprintf(
+                'Task %s is not affected and is billed as usual. Read it again with '
+                . 'waitForTerminal(); do not submit it again.',
+                $this->taskId,
+            );
+        }
+        if ($recovery !== null) {
+            return $specific === null ? $recovery : $specific . ' ' . $recovery;
+        }
+
+        return $specific ?? ($this->isRetryable()
+            ? 'Transient failure; retry with backoff.'
+            : 'Not retryable as sent. Fix the request, then resubmit.');
+    }
+
+    private function specificGuidance(): ?string
+    {
         $byReason = $this->assetErrorReason();
         if ($byReason !== null) {
             return $byReason->guidance();
         }
 
         return match ($this->businessCode) {
+            401 => 'The API key is missing, wrong or revoked. Check the environment variable this '
+                . 'client reads it from.',
+            403 => 'This API key lacks the permission for this call, or the account cannot call the API '
+                . 'right now. Check the key\'s permissions in the Console.',
             40003 => 'The uploaded bytes do not match the ticket: size, media type or file signature '
                 . 'differs from what the ticket declared. Request a fresh upload ticket and upload the '
                 . 'file again. Retrying the commit alone will fail identically.',
@@ -488,10 +533,15 @@ class SpicyApiError extends \RuntimeException
             40302 => 'The caller IP is outside this API key\'s allow list. Retrying from the same '
                 . 'address will keep failing.',
             40303 => 'The request came from a region this service does not serve. Not retryable.',
-            40310 => 'The account has not verified its email address yet, so it cannot run models. Open the '
-                . 'verification link sent at sign-up, or send a new one from the Console; the same key '
+            40309 => 'The account owner has to confirm being 18 or older. Do that in the Console, then send '
+                . 'the request again.',
+            40310 => 'The account has not verified its email address yet, so it cannot run models or call '
+                . 'the API. Open the verification link sent at sign-up, or send a new one from the Console; the same key '
                 . 'starts working as soon as the address is verified.',
-            409 => 'Idempotency conflict. This key was already used for a different request, or it '
+            409 => $this->retryAfterSeconds !== null
+                ? 'An earlier request under this Idempotency-Key is still being processed. Wait for '
+                . 'Retry-After.'
+                : 'Idempotency conflict. This key was already used for a different request, or it '
                 . 'belongs to a sibling API key of the same account. Resend the original request under '
                 . 'the original key — that returns the first task rather than creating a second — or '
                 . 'submit the changed request under a new key.',
@@ -505,11 +555,31 @@ class SpicyApiError extends \RuntimeException
                 . 'failure, so a retry that keeps it can never succeed.',
             503 => 'A dependency is temporarily unavailable. Back off, honouring Retry-After when present.',
             429 => 'Account rate limit exceeded. Back off, honouring Retry-After.',
+            42901 => 'Too many tasks of this account are running, and no task was created. Wait for one '
+                . 'to finish, then send the request again.',
             413 => 'The request body exceeds the accepted size. Upload large media instead of inlining it.',
-            default => $this->isRetryable()
-                ? 'Transient failure; retry with backoff.'
-                : 'Not retryable as sent. Fix the request, then resubmit.',
+            default => null,
         };
+    }
+
+    /**
+     * Complete an error once the call it ended is known.
+     *
+     * @internal
+     */
+    public function addRecovery(
+        string $advice,
+        ?string $taskId = null,
+        ?string $idempotencyKey = null,
+        bool $outcomeUnknown = false,
+    ): void {
+        $this->taskId ??= $taskId;
+        $this->idempotencyKey = $idempotencyKey;
+        $this->outcomeUnknown = $outcomeUnknown;
+        if ($advice !== '' && !str_contains($this->message, $advice)) {
+            $separator = preg_match('/[.!?]\z/', $this->message) === 1 ? ' ' : '. ';
+            $this->message .= $separator . $advice;
+        }
     }
 
     /** One line safe to log. It never contains the API key. */
@@ -524,6 +594,27 @@ class SpicyApiError extends \RuntimeException
             $this->reason === null ? '' : ' reason=' . $this->reason,
         );
     }
+}
+
+/**
+ * HTTP 402: the balance (business code 40201) or a spend cap (40202) does not
+ * cover the request. Never retried automatically.
+ */
+final class SpicyBillingError extends SpicyApiError
+{
+}
+
+/**
+ * HTTP 403: this key, account, address or region may not make the call, and
+ * `$businessCode` says which. Never retried automatically.
+ *
+ * 403 is a missing key permission or an account that cannot call the API,
+ * 40301 a model the key may not run, 40302 an IP address outside the key's
+ * allow list, 40303 an unserved region, 40309 a missing age confirmation and
+ * 40310 an unverified email address.
+ */
+final class SpicyPermissionError extends SpicyApiError
+{
 }
 
 /**
@@ -547,10 +638,11 @@ final class SpicyTimeoutError extends SpicyApiError
 {
     public function __construct(
         string $message,
-        public readonly ?string $taskId = null,
+        ?string $taskId = null,
         ?\Throwable $previous = null,
     ) {
         parent::__construct($message, previous: $previous);
+        $this->taskId = $taskId;
     }
 }
 
@@ -570,6 +662,84 @@ final class SpicyWebhookError extends \RuntimeException
     public function __construct(public readonly string $reason, string $message)
     {
         parent::__construct($message);
+    }
+}
+
+/**
+ * What is known about one paid request across all of its attempts.
+ *
+ * From the moment an attempt is sent until the platform refuses it, the task
+ * may exist. A later refusal says nothing about an earlier attempt: the API key
+ * and the rate limit are checked before the idempotency key is looked up.
+ *
+ * @internal
+ */
+final class CreateOutcome
+{
+    public bool $unknown = false;
+    public ?string $taskId = null;
+    private bool $before = false;
+
+    public function sending(): void
+    {
+        $this->before = $this->unknown;
+        $this->unknown = true;
+    }
+
+    public function answered(HttpResponse $response, mixed $envelope): void
+    {
+        if ($response->status >= 200 && $response->status < 300) {
+            // Only a success names the task it created.
+            $this->taskId = self::locatedTaskId($response);
+        } elseif (self::isRefusal($response, $envelope)) {
+            $this->unknown = $this->before;
+        } elseif (is_array($envelope) && ($envelope['code'] ?? null) === 50302) {
+            // A recorded failure of this very key, already refunded.
+            $this->unknown = false;
+        }
+    }
+
+    /**
+     * Whether the platform itself refused a request and nothing will come of it.
+     *
+     * An answer in any other shape comes from something in between (a proxy, a
+     * CDN), which cannot know what the platform did with the request. A 409 that
+     * names a time to come back is no refusal either: an earlier request under
+     * the same key is still being processed.
+     */
+    private static function isRefusal(HttpResponse $response, mixed $envelope): bool
+    {
+        if (!is_array($envelope)) {
+            return false;
+        }
+        $code = $envelope['code'] ?? null;
+        $requestId = $envelope['request_id'] ?? null;
+        if (!is_int($code) || !is_string($envelope['msg'] ?? null) || !is_string($requestId) || $requestId === '') {
+            return false;
+        }
+        $status = $response->status;
+        if ($code === 50301) {
+            return $status === 503;
+        }
+        if ($code === 409 && $response->header('Retry-After') !== null) {
+            return false;
+        }
+
+        return $status >= 400 && $status < 500 && $status !== 408
+            && ($code === $status || intdiv($code, 100) === $status);
+    }
+
+    /** The task named by the `Location` header of a successful create. */
+    private static function locatedTaskId(HttpResponse $response): ?string
+    {
+        $parts = parse_url(trim($response->header('Location') ?? ''));
+        if (!is_array($parts) || !str_ends_with($parts['path'] ?? '', '/jobs/recordInfo')) {
+            return null;
+        }
+        parse_str($parts['query'] ?? '', $query);
+        $taskId = $query['taskId'] ?? null;
+
+        return is_string($taskId) && trim($taskId) !== '' ? trim($taskId) : null;
     }
 }
 
@@ -1217,10 +1387,16 @@ final class SpicyClient
      *
      *  - the server deduplicates for 24 hours per API key, so a replay returns
      *    the original task rather than creating and billing a second one;
-     *  - it is the only thing that makes this call safe for this client to
-     *    retry automatically. Without a key, a retry after a timeout can create
-     *    a second paid task, so `retryable` below is false and the error is
+     *  - this client only retries the call automatically when you passed one.
+     *    Without it, a random key is generated and sent, and the first failure is
      *    handed straight back.
+     *
+     * Whatever fails, the {@see SpicyApiError} carries the key that was sent as
+     * `$idempotencyKey`. `$outcomeUnknown` is true when the task may exist all the
+     * same: send the same model, input and callBackUrl again under that key to get
+     * it back. When the server accepted the task but its answer was unreadable,
+     * `$taskId` names it. Nothing is thrown when PHP's own time limit ends the
+     * script, which is one more reason to pass a key you have stored.
      *
      * Reusing a key with different request semantics returns business code `409`,
      * and a sibling API key replaying the key gets `409` without the original task
@@ -1291,13 +1467,13 @@ final class SpicyClient
         }
 
         $headers = [];
+        $key = self::idempotencyKey();
         if ($idempotencyKey !== null) {
             // Contract: 1 to 128 characters, retained per account for 24 hours.
             $key = $this->requireIdentifier($idempotencyKey, 'idempotencyKey');
             if (strlen($key) > 128) {
                 throw new \InvalidArgumentException('idempotencyKey must be at most 128 characters');
             }
-            $headers['Idempotency-Key'] = $key;
         }
         if ($retentionSeconds !== null) {
             if ($retentionSeconds < 0) {
@@ -1331,17 +1507,75 @@ final class SpicyClient
             $timeoutSeconds = max($this->requestTimeoutSeconds, (float) $waitSeconds + 10.0);
         }
 
-        return $this->requireArray($this->request(
-            'POST',
+        return $this->sendCreate(
             $path,
-            body: $body,
-            headers: $headers,
-            // Only the idempotency key decides this. Neither the retention header nor wait makes
-            // a resend safe - and conversely, with a key present, resending after a wait timeout
-            // still returns the same task.
+            $body,
+            $key,
+            $headers,
+            // Only a key the caller passed decides this. Neither the retention header nor wait
+            // makes a resend safe - and conversely, with a key present, resending after a wait
+            // timeout still returns the same task.
             retryable: $idempotencyKey !== null,
             timeoutSeconds: $timeoutSeconds,
-        ));
+        );
+    }
+
+    /**
+     * Send a request that creates a paid task. Its errors say whether the task may exist.
+     *
+     * @param array<string,mixed>  $body
+     * @param array<string,string> $headers
+     *
+     * @return array<string,mixed>
+     */
+    private function sendCreate(
+        string $path,
+        array $body,
+        string $key,
+        array $headers,
+        bool $retryable,
+        ?float $timeoutSeconds = null,
+    ): array {
+        $outcome = new CreateOutcome();
+        try {
+            $task = $this->requireArray($this->request(
+                'POST',
+                $path,
+                body: $body,
+                headers: $headers + ['Idempotency-Key' => $key],
+                retryable: $retryable,
+                timeoutSeconds: $timeoutSeconds,
+                outcome: $outcome,
+            ));
+            if (!is_string($task['taskId'] ?? null) || trim($task['taskId']) === '') {
+                throw new SpicyApiError('the successful response named no task', status: 200, businessCode: 200);
+            }
+
+            return $task;
+        } catch (SpicyApiError $error) {
+            $advice = '';
+            if ($outcome->taskId !== null) {
+                $advice = sprintf(
+                    'Task %1$s was created and is billed as usual. Read it with '
+                    . 'waitForTerminal(\'%1$s\'); do not submit it again.',
+                    $outcome->taskId,
+                );
+            } elseif ($outcome->unknown) {
+                $advice = sprintf(
+                    'The task may have been created. Send the same request again with '
+                    . 'idempotencyKey: \'%s\' - an existing task is returned instead of a second paid one.',
+                    $key,
+                );
+            }
+            $error->addRecovery(
+                $this->redact($advice),
+                $outcome->taskId,
+                $key,
+                $outcome->taskId === null && $outcome->unknown,
+            );
+
+            throw $error;
+        }
     }
 
     /**
@@ -1381,6 +1615,10 @@ final class SpicyClient
      *  - the timeout throws {@see SpicyTimeoutError}, which does **not** mean
      *    the generation failed. The task is still running and still billable.
      *    Persist the task ID and reconcile later, or use a webhook.
+     *
+     * Every {@see SpicyApiError} this method throws, whatever ended the wait,
+     * carries the task ID as `$taskId`. Call it again with that ID instead of
+     * creating another task.
      *
      * `$timeoutSeconds` is the budget for the whole wait, and each poll is held
      * inside what is left of it. Two rules follow, and both matter:
@@ -1451,7 +1689,7 @@ final class SpicyClient
                     || $error->retryAfterSeconds === null
                     || $error->retryAfterSeconds > $this->maxRetryDelaySeconds
                     || $error->retryAfterSeconds <= $pollDeadline - $this->now()) {
-                    throw $error;
+                    throw self::whileWaitingFor($id, $error);
                 }
                 $this->sleep(min($this->positiveJitter($error->retryAfterSeconds), max(0.0, $deadline - $this->now())));
                 continue;
@@ -1467,7 +1705,11 @@ final class SpicyClient
                 if ($state === null) {
                     // An unknown state is not treated as terminal: calling it finished would
                     // silently discard a task that is still running.
-                    throw new SpicyApiError(sprintf('unknown task state "%s"', $raw), status: 200, businessCode: 200);
+                    throw self::whileWaitingFor($id, new SpicyApiError(
+                        sprintf('unknown task state "%s"', $raw),
+                        status: 200,
+                        businessCode: 200,
+                    ));
                 }
                 if ($state->isTerminal() && !self::hasPendingAssets($task)) {
                     return $task;
@@ -1481,7 +1723,7 @@ final class SpicyClient
             $interval = min($interval * 1.5, self::MAX_WAIT_INTERVAL_SECONDS);
         }
 
-        throw new SpicyTimeoutError(
+        throw self::whileWaitingFor($id, new SpicyTimeoutError(
             sprintf(
                 'task %s did not reach a terminal state within the local %.0fs deadline; '
                 . 'its remote state is unknown and it may still be running',
@@ -1489,7 +1731,19 @@ final class SpicyClient
                 $budget,
             ),
             taskId: $id,
-        );
+        ));
+    }
+
+    private static function whileWaitingFor(string $taskId, SpicyApiError $error): SpicyApiError
+    {
+        // A 404 means that this key cannot see such a task, so nothing is claimed about it.
+        $error->addRecovery($error->status === 404 ? '' : sprintf(
+            'This does not affect task %1$s, which is billed as usual. Read it again with '
+            . 'waitForTerminal(\'%1$s\'); do not submit it again.',
+            $taskId,
+        ), $taskId);
+
+        return $error;
     }
 
     /**
@@ -1501,25 +1755,24 @@ final class SpicyClient
      * charge, not a free redo.
      *
      * The optional `Idempotency-Key` is scoped to the source task and the retry
-     * action, and, as in {@see self::createTask()}, is what makes automatic
-     * retry of this call safe.
+     * action. As in {@see self::createTask()}, passing one is what turns on
+     * automatic retries, one is generated when you do not, and errors carry it.
      *
      * @return array<string,mixed> `CreateTaskResponse` plus `sourceTaskId`.
      */
     public function retryTask(string $taskId, ?string $idempotencyKey = null): array
     {
-        $headers = [];
-        if ($idempotencyKey !== null) {
-            $headers['Idempotency-Key'] = $this->requireIdentifier($idempotencyKey, 'idempotencyKey');
-        }
+        $key = $idempotencyKey === null
+            ? self::idempotencyKey()
+            : $this->requireIdentifier($idempotencyKey, 'idempotencyKey');
 
-        return $this->requireArray($this->request(
-            'POST',
+        return $this->sendCreate(
             '/jobs/retry',
-            body: ['taskId' => $this->requireIdentifier($taskId, 'taskId')],
-            headers: $headers,
+            ['taskId' => $this->requireIdentifier($taskId, 'taskId')],
+            $key,
+            [],
             retryable: $idempotencyKey !== null,
-        ));
+        );
     }
 
     /**
@@ -2187,6 +2440,7 @@ final class SpicyClient
         array $headers = [],
         bool $retryable = false,
         ?float $timeoutSeconds = null,
+        ?CreateOutcome $outcome = null,
     ): mixed {
         $requestHeaders = [
             'Accept' => 'application/json',
@@ -2220,6 +2474,13 @@ final class SpicyClient
             }
         }
 
+        $transport = $this->transport;
+        if ($outcome !== null && !$retryable && $transport instanceof CurlTransport) {
+            // This call must go out once. libcurl resends a request by itself when a kept-alive
+            // connection turns out to be dead; a clone starts without any connection to reuse.
+            $transport = clone $transport;
+        }
+
         $url = $this->baseUrl . $path;
         $lastError = null;
         $budget = $timeoutSeconds ?? $this->requestTimeoutSeconds;
@@ -2234,8 +2495,9 @@ final class SpicyClient
                     $budget,
                 ));
             }
+            $outcome?->sending();
             try {
-                $response = $this->transport->send(
+                $response = $transport->send(
                     $method,
                     $url,
                     $requestHeaders,
@@ -2289,6 +2551,7 @@ final class SpicyClient
             }
 
             $decoded = json_decode($response->body, true);
+            $outcome?->answered($response, $decoded);
             $error = $this->envelopeError($response, $decoded);
             if ($error === null) {
                 /** @var array<string,mixed> $decoded */
@@ -2361,7 +2624,14 @@ final class SpicyClient
             ? $data['reason']
             : null;
 
-        return new SpicyApiError(
+        // By business code alone: a proxy's own 403 page says nothing about the key.
+        $class = match (true) {
+            $code === 402, $code !== null && intdiv($code, 100) === 402 => SpicyBillingError::class,
+            $code === 403, $code !== null && intdiv($code, 100) === 403 => SpicyPermissionError::class,
+            default => SpicyApiError::class,
+        };
+
+        return new $class(
             $this->redact($message),
             status: $response->status,
             businessCode: $code,
